@@ -32,6 +32,13 @@ pub struct Voice {
     pub ops: [OperatorState; 6],
     /// Previous per-block gain per operator (for within-block interpolation).
     pub prev_gain: [f32; 6],
+    /// Per-operator base phase increment per sample (Hz / sample_rate),
+    /// excluding bend/LFO pitch (applied per block as a single factor).
+    pub freq_inc: [f32; 6],
+    /// Modulation routing from the algorithm: for each op, the source ops
+    /// that modulate it (flattened from `Algorithm::mod_matrix`).
+    pub mod_pairs: [[u8; 6]; 6],
+    pub mod_counts: [u8; 6],
     pub lfo: LfoState,
     pub note: u8,
     pub velocity: u8,
@@ -59,6 +66,9 @@ impl Voice {
             envs: std::array::from_fn(|_| DexedEnvelope::new()),
             ops: std::array::from_fn(|_| OperatorState::new()),
             prev_gain: [0.0; 6],
+            freq_inc: [0.0; 6],
+            mod_pairs: [[0; 6]; 6],
+            mod_counts: [0; 6],
             lfo: LfoState::new(),
             note: 60,
             velocity: 64,
@@ -94,6 +104,30 @@ impl Voice {
                 sample_rate,
             );
         }
+        self.refresh_frequency_cache();
+    }
+
+    /// Refresh the per-sample frequency cache and modulation routing after
+    /// note/patch changes. Every term here is constant within a render
+    /// block, so the per-sample loop only adds a precomputed increment
+    /// instead of re-evaluating powf/log2/exp chains per sample per op.
+    fn refresh_frequency_cache(&mut self) {
+        let note_hz = Patch::note_hz(self.note);
+        for (i, op) in self.patch.operators.iter().enumerate() {
+            let detune = 2.0f32.powf(Patch::detune_cents(op.detune, note_hz) / 1200.0);
+            self.freq_inc[i] =
+                note_hz * Patch::op_multiplier(op) * detune / self.sample_rate;
+        }
+        for (i, row) in self.algorithm.mod_matrix.iter().enumerate() {
+            let mut c = 0usize;
+            for j in 0..6 {
+                if row[j] {
+                    self.mod_pairs[i][c] = j as u8;
+                    c += 1;
+                }
+            }
+            self.mod_counts[i] = c as u8;
+        }
     }
 
     /// Swap the patch live without retriggering (TUI edit): keep envelope
@@ -115,6 +149,7 @@ impl Voice {
                 self.sample_rate,
             );
         }
+        self.refresh_frequency_cache();
     }
 
     /// Note-off: start releases (the voice keeps sounding through release).
@@ -178,9 +213,15 @@ impl Voice {
             }
         }
 
-        // Frequency bases (per-sample bend/LFO applied inside the loop).
-        let note_hz = Patch::note_hz(self.note);
+        // Bend + LFO pitch modulation are constant within a block, so the
+        // whole per-sample frequency chain collapses into a precomputed
+        // increment: freq_inc (per note/patch) x pitch_factor (per block).
         let bend_cents = self.bend * 100.0;
+        let pitch_factor = 2.0f32.powf((bend_cents + pmd_cents) / 1200.0);
+        let mut inc = [0.0f32; 6];
+        for i in 0..6 {
+            inc[i] = self.freq_inc[i] * pitch_factor;
+        }
 
         for s in 0..n {
             // Gain interpolation: gain advances once per sample.
@@ -193,20 +234,13 @@ impl Voice {
                 let i = op_idx as usize;
                 let op = &patch.operators[i];
 
-                // Frequency: base ratio x fine x detune x bend x LFO pitch mod.
-                // Detune shifts the note's base frequency (DX7 behavior),
-                // before the operator's coarse/fine ratio is applied.
-                let base = note_hz
-                    * Patch::op_multiplier(op)
-                    * 2.0f32.powf(Patch::detune_cents(op.detune, note_hz) / 1200.0);
-                let hz = base * 2.0f32.powf((bend_cents + pmd_cents) / 1200.0);
-
-                // FM input: post-gain outputs in cycles, weight 1.0.
+                // FM input: post-gain outputs in cycles, weight 1.0, via the
+                // precomputed modulation routing (no per-sample bool scan).
                 let mut fm = 0.0f32;
-                for j in 0..6 {
-                    if alg.mod_matrix[i][j] {
-                        fm += self.ops[j].out * FM_DEPTH;
-                    }
+                let mp = self.mod_pairs[i];
+                let mc = self.mod_counts[i] as usize;
+                for k in 0..mc {
+                    fm += self.ops[mp[k] as usize].out * FM_DEPTH;
                 }
                 // Feedback: the algorithm's feedback edge carries the source
                 // operator's last two outputs (one-sample delayed, averaged),
@@ -219,21 +253,22 @@ impl Voice {
                     fb_buf[0] = fb_buf[1];
                 }
 
-                // Advance the oscillator phase (kept in [0, 1) to avoid f32
-                // precision loss over long tails).
+                // Advance the oscillator phase with the precomputed increment
+                // (kept in [0, 1) to avoid f32 precision loss over long tails).
                 let st = &mut self.ops[i];
-                st.phase += hz * dt;
+                st.phase += inc[i];
                 if st.phase >= 1.0 {
-                    st.phase %= 1.0;
+                    // Truncate instead of `%= 1.0` (fmod is a libm call in
+                    // debug builds); inc can exceed 1.0 for high ratios.
+                    st.phase -= st.phase as i32 as f32;
                 }
 
-                // Waveform: sine for waveform 1 (DX7-authentic), tables below.
+                // Waveform: interpolated table lookup for every waveform.
+                // Table 1 is the pure sine; linear interpolation over 1024
+                // entries is transparent (~-90 dB THD) and far cheaper than
+                // a per-sample sin().
                 let mod_phase = st.phase + fm;
-                let wave = if op.waveform == 1 {
-                    (mod_phase * std::f32::consts::TAU).sin()
-                } else {
-                    wt.sample(op.waveform, mod_phase)
-                };
+                let wave = wt.sample(op.waveform, mod_phase);
 
                 let out_v = wave * op_gains[i] * amp_mod[i];
                 self.ops[i].out = out_v;
@@ -266,6 +301,8 @@ pub struct Engine {
     shared_patch: Arc<Mutex<Arc<Patch>>>,
     /// Sample rate of the current render (used at note-on for envelope scaling).
     sample_rate: f32,
+    /// Per-block scratch owned by the engine (no allocation per callback).
+    scratch: Vec<f32>,
 }
 
 impl Engine {
@@ -278,6 +315,7 @@ impl Engine {
             tick: 0,
             shared_patch: shared,
             sample_rate: 44100.0,
+            scratch: Vec::new(),
         }
     }
 
@@ -393,7 +431,8 @@ impl Engine {
         for s in out.iter_mut() {
             *s = 0.0;
         }
-        let mut scratch = vec![0.0f32; BLOCK_SAMPLES];
+        self.scratch.resize(BLOCK_SAMPLES, 0.0);
+        let scratch = &mut self.scratch;
         let mut pos = 0usize;
         while pos < frames {
             let n = (frames - pos).min(BLOCK_SAMPLES);

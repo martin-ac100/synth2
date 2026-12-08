@@ -341,18 +341,28 @@ impl WaveTables {
     }
 
     /// Sample waveform `w` (0..=32) at phase `phase` (cycles).
+    ///
+    /// Truncation arithmetic instead of `fract`/`floor`: those are libm
+    /// calls in debug builds and this runs per sample per operator. The
+    /// float-to-int cast truncates toward zero in two instructions.
     #[inline]
     pub fn sample(&self, w: u8, phase: f32) -> f32 {
         let w = w.min(32) as usize;
-        let mut p = phase.fract();
+        let mut p = phase - (phase as i32) as f32;
         if p < 0.0 {
             p += 1.0;
         }
+        if p >= 1.0 {
+            // f32 rounding can push p (e.g. -1e-9 + 1.0) to exactly 1.0.
+            p -= 1.0;
+        }
         let table = &self.tables[w];
         let idx = p * self.size as f32;
-        let i0 = idx as usize % self.size;
-        let i1 = (i0 + 1) % self.size;
-        let frac = idx - idx.floor();
+        // p is in [0, 1) so idx is in [0, size); clamp guards the rounding
+        // edge where idx can land exactly on size.
+        let i0 = (idx as u32 as usize).min(self.size - 1);
+        let i1 = if i0 + 1 < self.size { i0 + 1 } else { 0 };
+        let frac = idx - (idx as u32) as f32;
         table[i0] * (1.0 - frac) + table[i1] * frac
     }
 }
