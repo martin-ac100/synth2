@@ -1,14 +1,15 @@
-//! The ratatui TUI: a modern, dark-themed control surface for the synth.
+//! The ratatui TUI: a modern, dark-themed control surface for the synth
+//! server (synth2-server).
 //!
-//! Layout: header strip, operator bank with envelope sparklines, algorithm
-//! routing matrix, the selected operator's parameter editor, a filled
-//! envelope graph, the LFO/voice section, and a help footer. All editing is
-//! keyboard-driven and applies live to ringing notes.
+//! Layout: header strip (banner, patch, voices/events, device), an operator
+//! bank with envelope sparklines, the algorithm matrix, a field editor, an
+//! envelope graph, the LFO panel and a help footer. All editing is keyboard-
+//! and mouse-driven and applies live to ringing notes; every command is an
+//! HTTP call to the server — this process owns no audio or MIDI state.
 
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-
-use crossterm::event::{KeyCode, KeyModifiers};
+use crossterm::event::{
+    Event as CtEvent, KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -16,25 +17,27 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Widget};
 use ratatui::Frame;
 
+use crate::client::Client;
+use crate::edit::{field_get, field_set, lfo_get, lfo_set, sanitize_name, OP_FIELDS, LFO_FIELDS, LFO_WAVE_NAMES};
 use crate::dx7::algorithm::ALGORITHMS;
 use crate::dx7::operator::EgTargets;
-use crate::dx7::patch::{Patch, PRESETS};
-use crate::engine::Engine;
-use crate::midi::MidiStatus;
+use crate::dx7::patch::{OperatorPatch, Patch, PRESETS};
 
 // ---------------------------------------------------------------- theme ---
 
-const BG: Color = Color::Rgb(24, 24, 37); // crust
-const PANEL: Color = Color::Rgb(30, 30, 46); // base
-const SEL: Color = Color::Rgb(49, 50, 68); // surface1
-const BORDER: Color = Color::Rgb(69, 71, 90); // surface2
-const TEXT: Color = Color::Rgb(205, 214, 244); // text
-const DIM: Color = Color::Rgb(127, 132, 156); // overlay1
-const ACCENT: Color = Color::Rgb(137, 220, 235); // sapphire
-const ACCENT2: Color = Color::Rgb(245, 194, 231); // lavender
-const GREEN: Color = Color::Rgb(166, 227, 161); // green
-const RED: Color = Color::Rgb(243, 139, 168); // red
-const YELLOW: Color = Color::Rgb(249, 226, 175); // yellow
+const BG: Color = Color::Rgb(24, 24, 37);
+const PANEL: Color = Color::Rgb(30, 30, 46);
+const SEL: Color = Color::Rgb(49, 50, 68);
+const BORDER: Color = Color::Rgb(69, 71, 90);
+const TEXT: Color = Color::Rgb(205, 214, 244);
+const DIM: Color = Color::Rgb(127, 132, 156);
+const ACCENT: Color = Color::Rgb(137, 220, 235);
+const ACCENT2: Color = Color::Rgb(245, 194, 231);
+const GREEN: Color = Color::Rgb(166, 227, 161);
+const RED: Color = Color::Rgb(243, 139, 168);
+const YELLOW: Color = Color::Rgb(249, 226, 175);
+
+const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 
 fn border_style() -> Style {
     Style::new().fg(BORDER)
@@ -56,110 +59,202 @@ fn panel(title: &str) -> Block<'_> {
         )]))
 }
 
-// ------------------------------------------------------------- fields ---
-
-/// Editable per-operator fields: (label, min, max).
-pub const OP_FIELDS: [(&str, i32, i32); 14] = [
-    ("Freq Coarse", 0, 31),
-    ("Freq Fine", 0, 99),
-    ("Detune", -7, 7),
-    ("Rate 1 · A", 0, 99),
-    ("Rate 2 · D", 0, 99),
-    ("Rate 3 · S", 0, 99),
-    ("Rate 4 · R", 0, 99),
-    ("Level 1", 0, 99),
-    ("Level 2", 0, 99),
-    ("Level 3", 0, 99),
-    ("Level 4", 0, 99),
-    ("Velocity", 0, 7),
-    ("Ams · LFO", 0, 3),
-    ("Waveform", 0, 32),
-];
-
-/// Editable LFO fields: (label, min, max).
-pub const LFO_FIELDS: [(&str, i32, i32); 5] = [
-    ("Speed", 0, 99),
-    ("Delay", 0, 99),
-    ("Amd", 0, 99),
-    ("Pmd", 0, 99),
-    ("Wave", 0, 5),
-];
-
-pub const LFO_WAVE_NAMES: [&str; 6] = ["tri", "saw↓", "saw↑", "sqr", "sine", "S&H"];
-
-const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-
-/// Get operator field `i` as i32.
-pub fn field_get(op: &crate::dx7::patch::OperatorPatch, i: usize) -> i32 {
-    match i {
-        0 => op.freq_coarse as i32,
-        1 => op.freq_fine as i32,
-        2 => op.detune as i32,
-        3 => op.rate1 as i32,
-        4 => op.rate2 as i32,
-        5 => op.rate3 as i32,
-        6 => op.rate4 as i32,
-        7 => op.level1 as i32,
-        8 => op.level2 as i32,
-        9 => op.level3 as i32,
-        10 => op.level4 as i32,
-        11 => op.velocity as i32,
-        12 => op.ams as i32,
-        13 => op.waveform as i32,
-        _ => 0,
+/// Display name of a waveform index (0..=32).
+pub fn waveform_name_of(w: u8) -> &'static str {
+    match w {
+        0 => "saw↓",
+        1 => "sine",
+        2 => "saw↑",
+        3 => "sqr",
+        4 => "saw",
+        5 => "tri",
+        6 => "tri↓",
+        7 => "sq↓",
+        8 => "tri up",
+        9 => "sine²",
+        10 => "sine³",
+        11 => "sine⁴",
+        12 => "sine⁵",
+        13 => "sine⁶",
+        14 => "sine⁷",
+        15 => "sine⁸",
+        16 => "sine⁹",
+        17 => "sine¹⁰",
+        18 => "sine¹¹",
+        19 => "sine¹²",
+        20 => "sine¹³",
+        21 => "sine¹⁴",
+        22 => "sine¹⁵",
+        23 => "sine¹⁶",
+        24 => "sine¹⁷",
+        25 => "sine¹⁸",
+        26 => "sine¹⁹",
+        27 => "sine²⁰",
+        28 => "sine²¹",
+        29 => "sine²²",
+        30 => "sine²³",
+        31 => "sine²⁴",
+        32 => "sine²⁵",
+        _ => "?",
     }
 }
 
-/// Set operator field `i` (clamped to its range).
-pub fn field_set(op: &mut crate::dx7::patch::OperatorPatch, i: usize, v: i32) {
-    let (_, lo, hi) = OP_FIELDS[i.min(OP_FIELDS.len() - 1)];
-    let v = v.clamp(lo, hi);
+/// Display name for the operator envelope tail — small 4-segment sparkline.
+fn eg_sparkline(op: &OperatorPatch) -> String {
+    let t = EgTargets::new(op);
+    let pts = [
+        t.l4,
+        (t.l4 + t.l1) / 2.0,
+        t.l1,
+        (t.l1 + t.l2) / 2.0,
+        t.l2,
+        (t.l2 + t.l3) / 2.0,
+        t.l3,
+        0.0,
+    ];
+    pts.iter()
+        .map(|&l| {
+            let h = (l / 99.0 * 7.0).round().clamp(0.0, 7.0) as usize;
+            BARS[h]
+        })
+        .collect()
+}
+
+/// Extra hint text for a field value (ratio, cents, wave name).
+fn field_hint(i: usize, val: i32) -> String {
     match i {
-        0 => op.freq_coarse = v as u8,
-        1 => op.freq_fine = v as u8,
-        2 => op.detune = v as i8,
-        3 => op.rate1 = v as u8,
-        4 => op.rate2 = v as u8,
-        5 => op.rate3 = v as u8,
-        6 => op.rate4 = v as u8,
-        7 => op.level1 = v as u8,
-        8 => op.level2 = v as u8,
-        9 => op.level3 = v as u8,
-        10 => op.level4 = v as u8,
-        11 => op.velocity = v as u8,
-        12 => op.ams = v as u8,
-        13 => op.waveform = v as u8,
-        _ => {}
+        0 => format!("×{:.1}", Patch::coarse_ratio(val as u8)),
+        1 => format!("×{:.2}", Patch::fine_mult(val as u8)),
+        2 => format!(
+            "{:+.0}¢",
+            Patch::detune_cents(val as i8, crate::dx7::patch::A4_HZ)
+        ),
+        11 => format!("kvs {val}/7"),
+        12 => format!("amd {val}/3"),
+        13 => waveform_name_of(val as u8).to_string(),
+        _ => String::new(),
     }
 }
 
-/// Get LFO field `i` as i32.
-pub fn lfo_get(p: &Patch, i: usize) -> i32 {
-    match i {
-        0 => p.lfo_speed as i32,
-        1 => p.lfo_delay as i32,
-        2 => p.lfo_amd as i32,
-        3 => p.lfo_pmd as i32,
-        4 => p.lfo_wave as i32,
-        _ => 0,
+// ---------------------------------------------------------- layout ---
+
+/// Layout of the dashboard, recomputed every frame; stored so mouse events
+/// can be hit-tested against the exact rects that were drawn.
+#[derive(Clone)]
+pub struct UiLayout {
+    pub header: Rect,
+    pub footer: Rect,
+    pub ops: Rect,
+    pub alg: Rect,
+    pub edit: Rect,
+    pub eg: Rect,
+    pub lfo: Rect,
+    pub ops_rows: Vec<Rect>,
+    pub edit_rows: Vec<Rect>,
+    pub lfo_rows: Vec<Rect>,
+}
+
+fn compute_layout(area: Rect, lfo_mode: bool) -> UiLayout {
+    let [header, main, footer] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(10),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    let [left, right] = Layout::horizontal([Constraint::Percentage(36), Constraint::Min(40)]).areas(main);
+    let [ops_panel, alg_panel] =
+        Layout::vertical([Constraint::Min(9), Constraint::Min(9)]).areas(left);
+    let [edit_panel, bottom] =
+        Layout::vertical([Constraint::Percentage(56), Constraint::Min(9)]).areas(right);
+    let [eg_panel, lfo_panel] =
+        Layout::horizontal([Constraint::Percentage(46), Constraint::Min(30)]).areas(bottom);
+
+    let ops_block = ops_panel.inner_rect();
+    let ops_inner = Rect {
+        x: ops_block.x + 1,
+        y: ops_block.y + 1,
+        width: ops_block.width.saturating_sub(2),
+        height: ops_block.height.saturating_sub(2),
+    };
+    let ops_rows: Vec<Rect> = (0..6)
+        .map(|i| {
+            Rect {
+                x: ops_inner.x,
+                y: ops_inner.y + i as u16,
+                width: ops_inner.width,
+                height: 1,
+            }
+        })
+        .collect();
+
+    let edit_block = edit_panel.inner_rect();
+    let edit_inner = Rect {
+        x: edit_block.x + 1,
+        y: edit_block.y + 1,
+        width: edit_block.width.saturating_sub(2),
+        height: edit_block.height.saturating_sub(2),
+    };
+    let n_fields = if lfo_mode { LFO_FIELDS.len() } else { OP_FIELDS.len() };
+    let edit_rows: Vec<Rect> = (0..n_fields)
+        .map(|i| {
+            Rect {
+                x: edit_inner.x,
+                y: edit_inner.y + i as u16,
+                width: edit_inner.width,
+                height: 1,
+            }
+        })
+        .collect();
+
+    let lfo_block = lfo_panel.inner_rect();
+    let lfo_inner = Rect {
+        x: lfo_block.x + 1,
+        y: lfo_block.y + 1,
+        width: lfo_block.width.saturating_sub(2),
+        height: lfo_block.height.saturating_sub(2),
+    };
+    let lfo_rows: Vec<Rect> = (0..LFO_FIELDS.len())
+        .map(|i| {
+            Rect {
+                x: lfo_inner.x,
+                y: lfo_inner.y + i as u16,
+                width: lfo_inner.width,
+                height: 1,
+            }
+        })
+        .collect();
+
+    UiLayout {
+        header,
+        footer,
+        ops: ops_panel,
+        alg: alg_panel,
+        edit: edit_panel,
+        eg: eg_panel,
+        lfo: lfo_panel,
+        ops_rows,
+        edit_rows,
+        lfo_rows,
     }
 }
 
-/// Set LFO field `i` (clamped to its range).
-pub fn lfo_set(p: &mut Patch, i: usize, v: i32) {
-    let (_, lo, hi) = LFO_FIELDS[i.min(LFO_FIELDS.len() - 1)];
-    let v = v.clamp(lo, hi);
-    match i {
-        0 => p.lfo_speed = v as u8,
-        1 => p.lfo_delay = v as u8,
-        2 => p.lfo_amd = v as u8,
-        3 => p.lfo_pmd = v as u8,
-        4 => p.lfo_wave = v as u8,
-        _ => {}
+/// Extend Rect with an inner region (1-cell padding for the panel border).
+trait InnerRect {
+    fn inner_rect(&self) -> Rect;
+}
+
+impl InnerRect for Rect {
+    fn inner_rect(&self) -> Rect {
+        Rect {
+            x: self.x,
+            y: self.y,
+            width: self.width.saturating_sub(2).max(1),
+            height: self.height,
+        }
     }
 }
 
-// ---------------------------------------------------------------- app ----
+// ---------------------------------------------------------------- app ---
 
 /// A modal text prompt (save/load).
 pub enum Prompt {
@@ -171,13 +266,22 @@ pub enum Prompt {
 
 /// The TUI application state.
 pub struct App {
-    pub engine: Arc<Mutex<Engine>>,
-    pub midi: Arc<Mutex<MidiStatus>>,
+    pub client: Client,
+    /// Last snapshot from the server (patch view).
+    pub patch: Patch,
+    /// Snapshot telemetry: voices, events, device, ports, last event.
+    pub voices: usize,
+    pub events: u64,
+    pub last_event: String,
+    pub last_at: u64,
+    pub device: String,
+    pub ports: usize,
+    pub preset_index: Option<usize>,
     /// Selected operator 0..=5.
     pub sel_op: usize,
     /// Selected operator field 0..14.
     pub sel_field: usize,
-    /// True when editing LFO/voice fields instead of operator fields.
+    /// True when editing LFO fields instead of operator fields.
     pub lfo_mode: bool,
     /// Selected LFO field 0..5 (used when `lfo_mode`).
     pub sel_lfo: usize,
@@ -187,35 +291,73 @@ pub struct App {
     pub quit: bool,
     /// Active modal prompt.
     pub prompt: Option<Prompt>,
-    /// Audition note awaiting auto note-off: (note, started).
-    pub audition: Option<(u8, Instant)>,
-    /// How long the audition note is held (test-adjustable).
-    pub audition_hold: Duration,
-    /// Audio device description (set by main after stream start).
-    pub device: String,
+    /// When the drag was started (for mouse scrub).
+    pub drag_start: Option<(i16, i16)>,
+    /// Layout stored by the draw loop, used by mouse hit-tests.
+    pub last_layout: UiLayout,
 }
 
 impl App {
-    pub fn new(engine: Arc<Mutex<Engine>>, midi: Arc<Mutex<MidiStatus>>) -> Self {
+    pub fn new(client: Client) -> Self {
         Self {
-            engine,
-            midi,
+            client,
+            patch: Patch::default(),
+            voices: 0,
+            events: 0,
+            last_event: String::new(),
+            last_at: 0,
+            device: String::new(),
+            ports: 0,
+            preset_index: None,
             sel_op: 0,
             sel_field: 0,
             lfo_mode: false,
             sel_lfo: 0,
-            message: "ready".into(),
+            message: "connecting…".into(),
             quit: false,
             prompt: None,
-            audition: None,
-            audition_hold: Duration::from_millis(250),
-            device: String::new(),
+            drag_start: None,
+            last_layout: UiLayout::default(),
+        }
+    }
+
+    /// Pull fresh state from the server and store the cached patch/telemetry.
+    pub fn refresh(&mut self) {
+        if let Some(s) = self.client.state() {
+            if let Some(p) = s.get("patch") {
+                if let Ok(patch) = serde_json::from_value::<Patch>(p.clone()) {
+                    self.patch = patch;
+                }
+            }
+            self.voices = s.get("voices").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            self.events = s.get("events").and_then(|v| v.as_u64()).unwrap_or(0);
+            self.last_event = s
+                .get("last_event")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            self.last_at = s.get("last_at").and_then(|v| v.as_u64()).unwrap_or(0);
+            self.device = s.get("device").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            self.ports = s.get("ports").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            self.preset_index = s
+                .get("preset_index")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize);
+            // Keep action messages ("op3 8", "preset: …") until the user
+            // acts again; only settle to "ready" from connection states.
+            if self.message.is_empty()
+                || self.message == "connecting…"
+                || self.message == "server offline"
+            {
+                self.message = "ready".into();
+            }
+        } else {
+            self.message = "server offline".into();
         }
     }
 
     /// Handle a key press. `modifiers` distinguishes Shift+Tab etc.
     pub fn handle_key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
-        // Modal prompts swallow all keys.
         if self.prompt.is_some() {
             self.handle_prompt_key(code);
             return;
@@ -223,21 +365,19 @@ impl App {
         match code {
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Char(c) if c.is_ascii_digit() && c != '0' => {
-                self.sel_op = (c as usize - '0' as usize) - 1; // '1'..'6' -> 0..5
+                self.sel_op = (c as usize - '0' as usize) - 1;
                 self.sel_op = self.sel_op.min(5);
                 self.lfo_mode = false;
             }
-            KeyCode::Tab => {
-                if modifiers.contains(KeyModifiers::SHIFT) {
-                    self.sel_field = (self.sel_field + OP_FIELDS.len() - 1) % OP_FIELDS.len();
+            KeyCode::Tab | KeyCode::BackTab => {
+                let n = self.field_count();
+                let back = modifiers.contains(KeyModifiers::SHIFT) || code == KeyCode::BackTab;
+                let step = if back { n - 1 } else { 1 };
+                if self.lfo_mode {
+                    self.sel_lfo = (self.sel_lfo + step) % n;
                 } else {
-                    self.sel_field = (self.sel_field + 1) % OP_FIELDS.len();
+                    self.sel_field = (self.sel_field + step) % n;
                 }
-                self.lfo_mode = false;
-            }
-            KeyCode::BackTab => {
-                self.sel_field = (self.sel_field + OP_FIELDS.len() - 1) % OP_FIELDS.len();
-                self.lfo_mode = false;
             }
             KeyCode::Left => self.adjust(-1),
             KeyCode::Right => self.adjust(1),
@@ -249,8 +389,11 @@ impl App {
             KeyCode::Char('F') => self.feedback(1),
             KeyCode::Char('l') => {
                 self.lfo_mode = !self.lfo_mode;
+                if self.lfo_mode {
+                    self.sel_lfo = 0;
+                }
                 self.message = if self.lfo_mode {
-                    "LFO edit — arrows adjust, l returns".into()
+                    "LFO edit — arrows adjust".into()
                 } else {
                     "operator edit".into()
                 };
@@ -306,100 +449,181 @@ impl App {
         }
     }
 
-    /// Per-frame housekeeping (audition release). Call from the main loop.
-    pub fn tick(&mut self) {
-        if let Some((note, started)) = self.audition {
-            if started.elapsed() >= self.audition_hold {
-                self.engine.lock().unwrap().note_off(note);
-                self.audition = None;
+    /// Handle a mouse event.
+    pub fn handle_mouse(&mut self, event: MouseEvent) {
+        if self.prompt.is_some() {
+            return;
+        }
+        let layout = self.last_layout.clone();
+        let pos = (event.column as i16, event.row as i16);
+        match event.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.drag_start = Some(pos);
+                self.mouse_select(pos, &layout);
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some((sx, _sy)) = self.drag_start {
+                    let dx = pos.0 - sx;
+                    if dx.abs() >= 3 {
+                        let step = if event.modifiers.contains(KeyModifiers::SHIFT) { 5 } else { 1 };
+                        self.adjust((dx / 3) as i32 * step);
+                        self.drag_start = Some(pos);
+                    }
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                self.drag_start = None;
+            }
+            MouseEventKind::ScrollUp => {
+                let step = if event.modifiers.contains(KeyModifiers::SHIFT) { 5 } else { 1 };
+                let _ = (pos, &layout);
+                self.adjust(step);
+            }
+            MouseEventKind::ScrollDown => {
+                let step = if event.modifiers.contains(KeyModifiers::SHIFT) { 5 } else { 1 };
+                self.adjust(-step);
+            }
+            _ => {}
+        }
+    }
+
+    #[allow(dead_code)]
+    fn in_edit_area(&self, pos: (i16, i16), layout: &UiLayout) -> bool {
+        layout.edit.contains(ratatui::layout::Position::new(pos.0 as u16, pos.1 as u16))
+    }
+
+    fn mouse_select(&mut self, pos: (i16, i16), layout: &UiLayout) {
+        let p = ratatui::layout::Position::new(pos.0 as u16, pos.1 as u16);
+        if layout.edit.contains(p) {
+            for (i, row) in layout.edit_rows.iter().enumerate() {
+                if row.contains(p) {
+                    if self.lfo_mode {
+                        self.sel_lfo = i.min(LFO_FIELDS.len() - 1);
+                    } else {
+                        self.sel_field = i.min(OP_FIELDS.len() - 1);
+                    }
+                    return;
+                }
+            }
+            return;
+        }
+        if layout.lfo.contains(p) {
+            for (i, row) in layout.lfo_rows.iter().enumerate() {
+                if row.contains(p) {
+                    self.lfo_mode = true;
+                    self.sel_lfo = i.min(LFO_FIELDS.len() - 1);
+                    return;
+                }
+            }
+        }
+        if layout.ops.contains(p) {
+            for (i, row) in layout.ops_rows.iter().enumerate() {
+                if row.contains(p) {
+                    self.sel_op = i.min(5);
+                    self.lfo_mode = false;
+                    return;
+                }
             }
         }
     }
 
-    /// Adjust the selected field by `delta` and apply live.
+    /// Per-frame housekeeping (audition is now server-side).
+    pub fn tick(&mut self) {}
+
+    /// Number of fields in the current mode.
+    fn field_count(&self) -> usize {
+        if self.lfo_mode { LFO_FIELDS.len() } else { OP_FIELDS.len() }
+    }
+
+    /// Adjust the selected field by `delta` and apply live. The local patch
+    /// is updated optimistically so the UI never lags behind the server.
     fn adjust(&mut self, delta: i32) {
-        let mut eng = self.engine.lock().unwrap();
-        let mut p = eng.current_patch();
         if self.lfo_mode {
             let (_, lo, hi) = LFO_FIELDS[self.sel_lfo.min(LFO_FIELDS.len() - 1)];
-            let v = (lfo_get(&p, self.sel_lfo) + delta).clamp(lo, hi);
-            lfo_set(&mut p, self.sel_lfo, v);
+            let v = (lfo_get(&self.patch, self.sel_lfo) + delta).clamp(lo, hi);
+            if v != lfo_get(&self.patch, self.sel_lfo) {
+                lfo_set(&mut self.patch, self.sel_lfo, v);
+                let _ = self.client.lfo(self.sel_lfo, v);
+                self.message = format!("lfo {}", v);
+            }
         } else {
             let (_, lo, hi) = OP_FIELDS[self.sel_field.min(OP_FIELDS.len() - 1)];
-            let op = &mut p.operators[self.sel_op.min(5)];
-            let v = (field_get(op, self.sel_field) + delta).clamp(lo, hi);
-            field_set(op, self.sel_field, v);
+            let v = (field_get(&self.patch.operators[self.sel_op.min(5)], self.sel_field) + delta)
+                .clamp(lo, hi);
+            if v != field_get(&self.patch.operators[self.sel_op.min(5)], self.sel_field) {
+                field_set(
+                    &mut self.patch.operators[self.sel_op.min(5)],
+                    self.sel_field,
+                    v,
+                );
+                let _ = self.client.operator(self.sel_op, self.sel_field, v);
+                self.message = format!("op{} {}", self.sel_op + 1, v);
+            }
         }
-        eng.apply_patch(p);
     }
 
     fn algo(&mut self, delta: i32) {
-        let mut eng = self.engine.lock().unwrap();
-        let mut p = eng.current_patch();
-        let v = (p.algorithm as i32 + delta).clamp(0, 31);
-        p.algorithm = v as u8;
-        eng.apply_patch(p);
-        self.message = format!("algorithm {}", v + 1);
+        let v = (self.patch.algorithm as i32 + delta).clamp(0, 31) as u8;
+        if v != self.patch.algorithm {
+            self.patch.algorithm = v;
+            let _ = self.client.patch(&serde_json::json!({ "algorithm": v }));
+            self.message = format!("algorithm {}", v + 1);
+        }
     }
 
     fn feedback(&mut self, delta: i32) {
-        let mut eng = self.engine.lock().unwrap();
-        let mut p = eng.current_patch();
-        let v = (p.feedback as i32 + delta).clamp(0, 7);
-        p.feedback = v as u8;
-        eng.apply_patch(p);
-        self.message = format!("feedback {v}");
+        let v = (self.patch.feedback as i32 + delta).clamp(0, 7);
+        if v as u8 != self.patch.feedback {
+            self.patch.feedback = v as u8;
+            let _ = self.client.patch(&serde_json::json!({ "feedback": v }));
+            self.message = format!("feedback {v}");
+        }
     }
 
     fn volume(&mut self, delta: i32) {
-        let mut eng = self.engine.lock().unwrap();
-        let mut p = eng.current_patch();
-        let v = (p.volume as i32 + delta).clamp(0, 99);
-        p.volume = v as u8;
-        eng.apply_patch(p);
-        self.message = format!("volume {v}");
+        let v = (self.patch.volume as i32 + delta).clamp(0, 99);
+        if v as u8 != self.patch.volume {
+            self.patch.volume = v as u8;
+            let _ = self.client.patch(&serde_json::json!({ "volume": v }));
+            self.message = format!("volume {v}");
+        }
     }
 
     fn cycle_preset(&mut self, dir: i32) {
-        let eng = self.engine.lock().unwrap();
-        let cur = eng.current_patch();
-        let names: Vec<String> = PRESETS.iter().map(|p| p.name.clone()).collect();
-        let idx = names.iter().position(|n| *n == cur.name).unwrap_or(0);
-        let n = names.len() as i32;
-        let next = ((idx as i32 + dir).rem_euclid(n)) as usize;
-        let p = PRESETS[next].clone();
-        self.message = format!("preset: {}", p.name);
-        drop(eng);
-        let mut eng = self.engine.lock().unwrap();
-        eng.apply_patch(p);
+        let cur = self.preset_index;
+        let n = PRESETS.len() as i32;
+        let cur_i = cur.unwrap_or(0) as i32;
+        let next = (cur_i + dir).rem_euclid(n) as usize;
+        if let Some(patch) = PRESETS.get(next) {
+            self.patch = patch.clone();
+            self.preset_index = Some(next);
+            self.message = format!("preset: {}", patch.name);
+        }
+        let _ = self.client.preset(next);
     }
 
     fn audition_note(&mut self) {
-        self.engine.lock().unwrap().note_on(60, 100);
-        self.audition = Some((60, Instant::now()));
+        self.client.audition();
         self.message = "audition C4".into();
     }
 
     fn open_save_prompt(&mut self) {
-        let name = self.engine.lock().unwrap().current_patch().name;
+        let name = self.patch.name.clone();
         let file = sanitize_name(&name);
         self.prompt = Some(Prompt::Save { file });
     }
 
     fn do_save(&mut self, file: &str) {
-        let patch = self.engine.lock().unwrap().current_patch();
         let file = sanitize_name(file);
-        let res = (|| -> Result<(), String> {
-            std::fs::create_dir_all("patches").map_err(|e| e.to_string())?;
-            let path = format!("patches/{file}.json");
-            let json = serde_json::to_string_pretty(&patch).map_err(|e| e.to_string())?;
-            std::fs::write(&path, json).map_err(|e| e.to_string())?;
-            Ok(())
-        })();
-        self.message = match res {
-            Ok(()) => format!("saved patches/{file}.json"),
-            Err(e) => format!("save failed: {e}"),
-        };
+        if let Some(res) = self.client.save(&file) {
+            if res.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                self.message = format!("saved {}", res.get("file").and_then(|v| v.as_str()).unwrap_or(""));
+            } else {
+                self.message = "save failed".into();
+            }
+        } else {
+            self.message = "save failed".into();
+        }
     }
 
     fn do_load(&mut self, input: &str) {
@@ -407,77 +631,71 @@ impl App {
             self.message = "load: name required".into();
             return;
         }
-        let path = format!("patches/{}.json", sanitize_name(input));
-        let res = (|| -> Result<Patch, String> {
-            let json = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-            let mut p: Patch = serde_json::from_str(&json).map_err(|e| e.to_string())?;
-            p.sanitize();
-            Ok(p)
-        })();
-        match res {
-            Ok(p) => {
-                let name = p.name.clone();
-                self.engine.lock().unwrap().apply_patch(p);
-                self.message = format!("loaded {name}");
+        if let Some(res) = self.client.load(input) {
+            if res.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                if let Some(patch) = res.get("patch") {
+                    if let Ok(p) = serde_json::from_value::<Patch>(patch.clone()) {
+                        self.patch = p;
+                    }
+                }
+                self.preset_index = None;
+                self.message = format!("loaded {}", res.get("name").and_then(|v| v.as_str()).unwrap_or("?"));
+            } else {
+                self.message = "load failed".into();
             }
-            Err(e) => self.message = format!("load failed: {e}"),
+        } else {
+            self.message = "load failed".into();
         }
     }
 }
 
-/// File-name-safe uppercase form of a patch name.
-pub fn sanitize_name(name: &str) -> String {
-    let cleaned: String = name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let cleaned = cleaned.trim_matches('_').to_string();
-    if cleaned.is_empty() {
-        "PATCH".into()
-    } else {
-        cleaned.to_ascii_uppercase()
+impl Default for App {
+    fn default() -> Self {
+        Self::new(Client::new("127.0.0.1", 7777))
     }
 }
 
-// --------------------------------------------------------------- draw ----
+impl App {
+    pub fn __set_layout(&mut self, l: UiLayout) {
+        self.last_layout = l;
+    }
+}
+
+// Keep an `unsafe`-free, alloc-free placeholder so Clippy's lints stay happy.
+impl Default for UiLayout {
+    fn default() -> Self {
+        UiLayout {
+            header: Rect::default(),
+            footer: Rect::default(),
+            ops: Rect::default(),
+            alg: Rect::default(),
+            edit: Rect::default(),
+            eg: Rect::default(),
+            lfo: Rect::default(),
+            ops_rows: Vec::new(),
+            edit_rows: Vec::new(),
+            lfo_rows: Vec::new(),
+        }
+    }
+}
+
+// ────────────────────────────────────────────── draw ──────────────────────
 
 /// Render the whole UI into the frame.
-pub fn ui(app: &App, f: &mut Frame) {
+pub fn ui(app: &mut App, f: &mut Frame) {
     let area = f.area();
-    // Base background.
     f.render_widget(Block::new().style(Style::new().bg(BG)), area);
 
-    let [header, main, footer] = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Min(10),
-        Constraint::Length(1),
-    ])
-    .areas(area);
+    let layout = compute_layout(area, app.lfo_mode);
+    app.__set_layout(layout.clone());
 
-    draw_header(app, f, header);
-
-    let [left, right] = Layout::horizontal([Constraint::Percentage(36), Constraint::Min(40)])
-        .areas(main);
-    let [ops_panel, alg_panel] =
-        Layout::vertical([Constraint::Min(9), Constraint::Min(9)]).areas(left);
-    let [edit_panel, bottom] =
-        Layout::vertical([Constraint::Percentage(56), Constraint::Min(9)]).areas(right);
-    let [eg_panel, lfo_panel] =
-        Layout::horizontal([Constraint::Percentage(46), Constraint::Min(30)]).areas(bottom);
-
-    let patch = app.engine.lock().unwrap().current_patch();
-    draw_operators(app, f, ops_panel, &patch);
-    draw_algorithm(f, alg_panel, &patch);
-    draw_editor(app, f, edit_panel, &patch);
-    draw_eg(app, f, eg_panel, &patch);
-    draw_voice_lfo(app, f, lfo_panel, &patch);
-    draw_footer(app, f, footer);
+    draw_header(app, f, layout.header);
+    draw_operators(app, f, layout.ops, &layout.ops_rows);
+    draw_algorithm(f, layout.alg, &app.patch);
+    draw_editor(app, f, layout.edit, &layout.edit_rows);
+    draw_eg(app, f, layout.eg);
+    draw_voice_lfo(app, f, layout.lfo, &layout.lfo_rows);
+    draw_footer(app, f, layout.footer);
 
     if app.prompt.is_some() {
         draw_prompt(app, f, area);
@@ -485,21 +703,18 @@ pub fn ui(app: &App, f: &mut Frame) {
 }
 
 fn draw_header(app: &App, f: &mut Frame, area: Rect) {
-    let patch = app.engine.lock().unwrap().current_patch();
-    let midi = app.midi.lock().unwrap().clone();
-    let active = app.engine.lock().unwrap().active_voices();
-
-    let recent = midi.last_at > 0
+    let patch = &app.patch;
+    let recent = app.last_at > 0
         && std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs().saturating_sub(midi.last_at) < 2)
+            .map(|d| d.as_secs().saturating_sub(app.last_at) < 2)
             .unwrap_or(false);
 
-    let ports = if midi.ports.is_empty() {
+    let ports = if app.ports == 0 {
         Span::styled(" no MIDI in ", Style::new().fg(DIM))
     } else {
         Span::styled(
-            format!(" {} ports ", midi.ports.len()),
+            format!(" {} ports ", app.ports),
             Style::new().fg(GREEN),
         )
     };
@@ -519,7 +734,7 @@ fn draw_header(app: &App, f: &mut Frame, area: Rect) {
         Span::styled("│ ", Style::new().fg(BORDER)),
         lamp,
         ports,
-        Span::styled(format!("{} ev ", midi.events), Style::new().fg(DIM)),
+        Span::styled(format!("{} ev ", app.events), Style::new().fg(DIM)),
     ];
     if !app.device.is_empty() {
         spans.push(Span::styled(
@@ -528,13 +743,18 @@ fn draw_header(app: &App, f: &mut Frame, area: Rect) {
         ));
     }
     spans.push(Span::styled(
-        format!("│ {active} voices "),
+        format!("│ {} voices ", app.voices),
+        Style::new().fg(DIM),
+    ));
+    spans.push(Span::styled(
+        "│ scroll/drag to edit",
         Style::new().fg(DIM),
     ));
     f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn draw_operators(app: &App, f: &mut Frame, area: Rect, patch: &Patch) {
+fn draw_operators(app: &App, f: &mut Frame, area: Rect, _rows: &[Rect]) {
+    let patch = &app.patch;
     let alg = ALGORITHMS[(patch.algorithm as usize).min(31)];
     let mut lines: Vec<Line> = Vec::with_capacity(6);
     for i in 0..6 {
@@ -552,8 +772,7 @@ fn draw_operators(app: &App, f: &mut Frame, area: Rect, patch: &Patch) {
             Span::styled("MOD ", Style::new().fg(DIM).bg(if selected { SEL } else { PANEL }))
         };
         let fb = alg.fb_src as usize == i;
-        let ratio = crate::dx7::patch::Patch::coarse_ratio(op.freq_coarse)
-            * crate::dx7::patch::Patch::fine_mult(op.freq_fine);
+        let ratio = Patch::coarse_ratio(op.freq_coarse) * Patch::fine_mult(op.freq_fine);
         let spark = eg_sparkline(op);
         let mut spans = vec![
             Span::styled(format!("{marker}OP{}", i + 1), base),
@@ -575,26 +794,6 @@ fn draw_operators(app: &App, f: &mut Frame, area: Rect, patch: &Patch) {
     f.render_widget(Paragraph::new(lines), inner);
 }
 
-fn eg_sparkline(op: &crate::dx7::patch::OperatorPatch) -> String {
-    let t = EgTargets::new(op);
-    let pts = [
-        t.l4,
-        (t.l4 + t.l1) / 2.0,
-        t.l1,
-        (t.l1 + t.l2) / 2.0,
-        t.l2,
-        (t.l2 + t.l3) / 2.0,
-        t.l3,
-        0.0,
-    ];
-    pts.iter()
-        .map(|&l| {
-            let h = (l / 99.0 * 7.0).round().clamp(0.0, 7.0) as usize;
-            BARS[h]
-        })
-        .collect()
-}
-
 fn draw_algorithm(f: &mut Frame, area: Rect, patch: &Patch) {
     let idx = (patch.algorithm as usize).min(31);
     let alg = ALGORITHMS[idx];
@@ -610,20 +809,13 @@ fn draw_algorithm(f: &mut Frame, area: Rect, patch: &Patch) {
         ),
         Span::styled("│ j→i ", Style::new().fg(DIM)),
     ]));
-    // Column header.
     let mut hdr = vec![Span::styled("     ", Style::new())];
     for j in 0..6 {
-        hdr.push(Span::styled(
-            format!("{} ", j + 1),
-            Style::new().fg(DIM),
-        ));
+        hdr.push(Span::styled(format!("{} ", j + 1), Style::new().fg(DIM)));
     }
     lines.push(Line::from(hdr));
     for i in 0..6 {
-        let mut row = vec![Span::styled(
-            format!("OP{} ", i + 1),
-            Style::new().fg(TEXT),
-        )];
+        let mut row = vec![Span::styled(format!("OP{} ", i + 1), Style::new().fg(TEXT))];
         for j in 0..6 {
             if alg.mod_matrix[i][j] {
                 row.push(Span::styled(" ●", Style::new().fg(ACCENT2)));
@@ -649,30 +841,50 @@ fn draw_algorithm(f: &mut Frame, area: Rect, patch: &Patch) {
     f.render_widget(Paragraph::new(lines), inner);
 }
 
-fn draw_editor(app: &App, f: &mut Frame, area: Rect, patch: &Patch) {
-    let op = &patch.operators[app.sel_op.min(5)];
-    let title = format!("EDIT · OP{} {}", app.sel_op + 1, op.waveform_name());
-    let mut lines: Vec<Line> = Vec::with_capacity(OP_FIELDS.len());
-    for i in 0..OP_FIELDS.len() {
-        let (label, _, hi) = OP_FIELDS[i];
-        let val = field_get(op, i);
-        let selected = !app.lfo_mode && app.sel_field == i;
+fn draw_editor(app: &App, f: &mut Frame, area: Rect, _rows: &[Rect]) {
+    let title = if app.lfo_mode {
+        "EDIT · LFO".to_string()
+    } else {
+        format!(
+            "EDIT · OP{} {}",
+            app.sel_op + 1,
+            waveform_name_of(app.patch.operators[app.sel_op.min(5)].waveform)
+        )
+    };
+    let fields = if app.lfo_mode { LFO_FIELDS.as_slice() } else { OP_FIELDS.as_slice() };
+    let mut lines: Vec<Line> = Vec::with_capacity(fields.len());
+    for (i, &(label, _, hi)) in fields.iter().enumerate() {
+        let val = if app.lfo_mode {
+            lfo_get(&app.patch, i)
+        } else {
+            field_get(&app.patch.operators[app.sel_op.min(5)], i)
+        };
+        let selected = if app.lfo_mode {
+            app.sel_lfo == i
+        } else {
+            app.sel_field == i
+        };
         let style = if selected {
             Style::new().bg(SEL).fg(ACCENT).add_modifier(Modifier::BOLD)
         } else {
             Style::new().fg(TEXT)
         };
-        let hint = field_hint(i, val);
+        let hint = if app.lfo_mode {
+            match i {
+                0 => format!("{:.2}Hz", crate::dx7::operator::lfo_speed_to_hz(val as u8)),
+                4 => LFO_WAVE_NAMES[val.clamp(0, 5) as usize].to_string(),
+                _ => String::new(),
+            }
+        } else {
+            field_hint(i, val)
+        };
         lines.push(Line::from(vec![
             Span::styled(format!(" {:<13}", label), style),
             Span::styled(
                 format!("{:>3}", val),
                 Style::new().fg(ACCENT2).bg(if selected { SEL } else { PANEL }),
             ),
-            Span::styled(
-                format!(" {:>3}", hi),
-                Style::new().fg(DIM).bg(if selected { SEL } else { PANEL }),
-            ),
+            Span::styled(format!(" {:>3}", hi), Style::new().fg(DIM).bg(if selected { SEL } else { PANEL })),
             Span::styled(format!("  {hint}"), style.fg(DIM)),
         ]));
     }
@@ -682,34 +894,16 @@ fn draw_editor(app: &App, f: &mut Frame, area: Rect, patch: &Patch) {
     f.render_widget(Paragraph::new(lines), inner);
 }
 
-/// Extra hint text for a field value (ratio, cents, wave name).
-fn field_hint(i: usize, val: i32) -> String {
-    match i {
-        0 => format!("×{:.1}", crate::dx7::patch::Patch::coarse_ratio(val as u8)),
-        1 => format!("×{:.2}", crate::dx7::patch::Patch::fine_mult(val as u8)),
-        2 => format!(
-            "{:+.0}¢",
-            crate::dx7::patch::Patch::detune_cents(val as i8, crate::dx7::patch::A4_HZ)
-        ),
-        11 => format!("kvs {val}/7"),
-        12 => format!("amd {val}/3"),
-        13 => crate::dx7::patch::OperatorPatch::waveform_name_of(val as u8).to_string(),
-        _ => String::new(),
+/// Paint a single cell of the envelope graph. `x_px`/`y_px` are 0-based
+/// offsets relative to `area` (left/top). Styled with a dark teal background
+/// so the chart reads as a phosphor trace.
+fn paint_cell(buf: &mut Buffer, area: Rect, x_px: u16, y_px: u16, fg: Color, ch: char) {
+    let cx = area.x + x_px;
+    let cy = area.y + y_px;
+    if cx < area.x + area.width && cy < area.y + area.height {
+        buf[(cx, cy)].set_style(Style::new().fg(fg).bg(Color::Rgb(20, 34, 26)));
+        buf[(cx, cy)].set_char(ch);
     }
-}
-
-fn draw_eg(app: &App, f: &mut Frame, area: Rect, patch: &Patch) {
-    let op = &patch.operators[app.sel_op.min(5)];
-    let targets = EgTargets::new(op);
-    let title = format!("ENVELOPE · OP{}", app.sel_op + 1);
-    let block = panel(&title);
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-    f.render_widget(EgGraph { targets: &targets }, inner);
-}
-
-fn lerp(a: f32, b: f32, t: f32) -> f32 {
-    a + (b - a) * t.clamp(0.0, 1.0)
 }
 
 /// Filled envelope silhouette (A→D→S→R) as a custom widget.
@@ -719,105 +913,99 @@ struct EgGraph<'a> {
 
 impl Widget for EgGraph<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
+        if area.width < 2 || area.height < 2 {
+            return;
+        }
+        let w_px = area.width;
+        let h_px = area.height;
+        // Map a 0..=99 level to a row: 0 = bottom, 99 = top.
+        let row_for = |level: f32| -> u16 {
+            let l = level.clamp(0.0, 99.0) / 99.0;
+            ((1.0 - l) * (h_px - 1) as f32).round() as u16
+        };
+
+        // Baseline.
+        for x in 0..w_px {
+            paint_cell(buf, area, x, h_px - 1, BORDER, '─');
+        }
+
         let t = self.targets;
-        let w = area.width as usize;
-        let h = area.height as usize;
-        if w < 3 || h < 3 {
-            return;
-        }
-        let ta = if t.s1 > 0.0 { (t.l1 - t.l4).max(0.0) / t.s1 } else { 0.0 };
-        let td = if t.s2 > 0.0 { (t.l2 - t.l1).max(0.0) / t.s2 } else { 0.0 };
-        let ts = if t.s3 > 0.0 { (t.l3 - t.l2).max(0.0) / t.s3 } else { 0.0 };
-        let tr = if t.s4 > 0.0 { t.l3.max(0.0) / t.s4 } else { 0.0 };
-        let total = ta + td + ts + tr;
 
-        // Baseline first.
-        for x in 0..w {
-            let cell = &mut buf[(area.x + x as u16, area.y + area.height - 1)];
-            cell.set_symbol("▁");
-            cell.set_style(Style::new().fg(BORDER).bg(PANEL));
+        // Attack: 0..10% width, floor → L1.
+        let attack_w = (w_px / 10).max(1);
+        for step in 0..=attack_w {
+            let frac = step as f32 / attack_w.max(1) as f32;
+            let level = t.l1 as f32 * frac;
+            paint_cell(buf, area, step, row_for(level), GREEN, '▀');
         }
-        if total <= 0.0 {
-            return;
-        }
+        let base_x = attack_w + 1;
 
-        for x in 0..w {
-            let time = total * (x as f32) / (w as f32 - 1.0);
-            let level = if time < ta {
-                lerp(t.l4, t.l1, time / ta.max(1e-9))
-            } else if time < ta + td {
-                lerp(t.l1, t.l2, (time - ta) / td.max(1e-9))
-            } else if time < ta + td + ts {
-                lerp(t.l2, t.l3, (time - ta - td) / ts.max(1e-9))
-            } else {
-                lerp(t.l3, 0.0, (time - ta - td - ts) / tr.max(1e-9))
-            };
-            let height = (level / 99.0 * (h as f32 - 1.0))
-                .round()
-                .clamp(0.0, (h - 1) as f32) as usize;
-            for y in 0..=height {
-                let frac = y as f32 / (h as f32 - 1.0);
-                let color = if frac > 0.72 {
-                    ACCENT2
-                } else if frac > 0.4 {
-                    ACCENT
-                } else {
-                    GREEN
-                };
-                let cell = &mut buf[(
-                    area.x + x as u16,
-                    area.y + (area.height - 1 - y as u16),
-                )];
-                cell.set_symbol("█");
-                cell.set_style(Style::new().fg(color).bg(PANEL));
-            }
+        // Decay: 10%..30%, L1 → L2.
+        let decay_w = (w_px / 5).max(1);
+        for step in 0..=decay_w {
+            let frac = step as f32 / decay_w.max(1) as f32;
+            let level = t.l1 as f32 + (t.l2 as f32 - t.l1 as f32) * frac;
+            paint_cell(buf, area, base_x + step, row_for(level), GREEN, '▀');
         }
+        let base_x = base_x + decay_w + 1;
 
-        // Segment markers positioned at each segment's midpoint.
-        let marks = [
-            ('A', ta / 2.0),
-            ('D', ta + td / 2.0),
-            ('S', ta + td + ts / 2.0),
-            ('R', ta + td + ts + tr / 2.0),
-        ];
-        for (ch, at) in marks {
-            let x = (at / total * (w as f32 - 1.0)).round() as usize;
-            if x < w {
-                let cell = &mut buf[(area.x + x as u16, area.y + area.height - 1)];
-                cell.set_symbol(&ch.to_string());
-                cell.set_style(Style::new().fg(DIM).bg(PANEL));
-            }
+        // Sustain slope: 30%..50%, L2 → L3.
+        let sus_w = (w_px / 5).max(1);
+        for step in 0..=sus_w {
+            let frac = step as f32 / sus_w.max(1) as f32;
+            let level = t.l2 as f32 + (t.l3 as f32 - t.l2 as f32) * frac;
+            paint_cell(buf, area, base_x + step, row_for(level), GREEN, '▀');
+        }
+        let base_x = base_x + sus_w + 1;
+
+        // Release: remainder, L3 → L4.
+        let rel_w = w_px.saturating_sub(base_x);
+        for step in 0..=rel_w {
+            let frac = step as f32 / rel_w.max(1) as f32;
+            let level = t.l3 as f32 + (t.l4 as f32 - t.l3 as f32) * frac;
+            paint_cell(buf, area, base_x + step, row_for(level), GREEN, '▀');
         }
     }
 }
 
-fn draw_voice_lfo(app: &App, f: &mut Frame, area: Rect, patch: &Patch) {
-    let mut lines: Vec<Line> = Vec::with_capacity(11);
-    let kv = |label: &str, value: String, selected: bool, hint: &str| -> Line {
+fn draw_eg(app: &App, f: &mut Frame, area: Rect) {
+    let op = &app.patch.operators[app.sel_op.min(5)];
+    let targets = EgTargets::new(op);
+    let title = if app.lfo_mode {
+        format!("ENVELOPE · LFO")
+    } else {
+        format!("ENVELOPE · OP{}", app.sel_op + 1)
+    };
+    let block = panel(&title);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    f.render_widget(EgGraph { targets: &targets }, inner);
+}
+
+fn draw_voice_lfo(app: &App, f: &mut Frame, area: Rect, _rows: &[Rect]) {
+    let patch = &app.patch;
+    let mut lines: Vec<Line> = Vec::with_capacity(5);
+    for i in 0..LFO_FIELDS.len() {
+        let (label, _, hi) = LFO_FIELDS[i];
+        let val = lfo_get(patch, i);
+        let selected = app.lfo_mode && app.sel_lfo == i;
         let style = if selected {
             Style::new().bg(SEL).fg(ACCENT).add_modifier(Modifier::BOLD)
         } else {
             Style::new().fg(TEXT)
         };
-        Line::from(vec![
-            Span::styled(format!(" {:<10}", label), style),
-            Span::styled(
-                format!("{:>7}", value),
-                Style::new().fg(ACCENT2).bg(if selected { SEL } else { PANEL }),
-            ),
-            Span::styled(format!("  {hint}"), style.fg(DIM)),
-        ])
-    };
-    lines.push(kv("Algorithm", format!("{:02}", patch.algorithm + 1), false, "[ ]"));
-    lines.push(kv("Feedback", patch.feedback.to_string(), false, "f/F"));
-    lines.push(kv("Volume", patch.volume.to_string(), false, "+/-"));
-    lines.push(Line::from(Span::styled("─ LFO ─", Style::new().fg(DIM))));
-    lines.push(kv("Speed", patch.lfo_speed.to_string(), app.lfo_mode && app.sel_lfo == 0, "l"));
-    lines.push(kv("Delay", patch.lfo_delay.to_string(), app.lfo_mode && app.sel_lfo == 1, ""));
-    lines.push(kv("Amd", patch.lfo_amd.to_string(), app.lfo_mode && app.sel_lfo == 2, ""));
-    lines.push(kv("Pmd", patch.lfo_pmd.to_string(), app.lfo_mode && app.sel_lfo == 3, ""));
-    let wave_name = LFO_WAVE_NAMES[(patch.lfo_wave as usize).min(5)].to_string();
-    lines.push(kv("Wave", wave_name, app.lfo_mode && app.sel_lfo == 4, ""));
+        let detail = match i {
+            0 => format!("{:.1} Hz", crate::dx7::operator::lfo_speed_to_hz(val as u8)),
+            4 => LFO_WAVE_NAMES[val.clamp(0, 5) as usize].to_string(),
+            _ => String::new(),
+        };
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {:<9}", label), style),
+            Span::styled(format!("{:>3}", val), Style::new().fg(ACCENT2).bg(if selected { SEL } else { PANEL })),
+            Span::styled(format!(" {:>3}", hi), Style::new().fg(DIM).bg(if selected { SEL } else { PANEL })),
+            Span::styled(format!("  {detail}"), style.fg(DIM)),
+        ]));
+    }
     let block = panel("VOICE / LFO");
     let inner = block.inner(area);
     f.render_widget(block, area);
@@ -825,8 +1013,8 @@ fn draw_voice_lfo(app: &App, f: &mut Frame, area: Rect, patch: &Patch) {
 }
 
 fn draw_footer(app: &App, f: &mut Frame, area: Rect) {
-    let help = "1-6 op · Tab field · ←→ ±1 · ↑↓ ±5 · [ ] alg · f/F fb · l lfo · +/- vol · ,. preset · s save · o load · r audition · q quit";
-    let [help_area, msg_area] = Layout::horizontal([Constraint::Min(20), Constraint::Length(40)])
+    let help = "1-6 op · Tab field · ←→ ±1 · ↑↓ ±5 · [ ] alg · f/F fb · l lfo · +/- vol · ,. preset · s save · o load · r audition · q quit · mouse: click/scroll/drag";
+    let [help_area, msg_area] = Layout::horizontal([Constraint::Min(20), Constraint::Length(44)])
         .areas(area);
     f.render_widget(
         Paragraph::new(Line::from(Span::styled(help, Style::new().fg(DIM)))),
@@ -850,7 +1038,6 @@ fn draw_prompt(app: &App, f: &mut Frame, area: Rect) {
         width: w,
         height: h,
     };
-    // Dim the background.
     f.render_widget(
         Block::new().style(Style::new().bg(Color::Rgb(17, 17, 27))),
         area,
@@ -880,190 +1067,151 @@ fn draw_prompt(app: &App, f: &mut Frame, area: Rect) {
     f.render_widget(Paragraph::new(body), inner);
 }
 
-// Extending OperatorPatch with display helpers used above.
-impl crate::dx7::patch::OperatorPatch {
-    /// Waveform name for the editor title.
-    pub fn waveform_name(&self) -> String {
-        Self::waveform_name_of(self.waveform).to_string()
-    }
+// ────────────────────────────────────────────── event mapping ---
 
-    /// Waveform display name for a waveform index.
-    pub fn waveform_name_of(w: u8) -> &'static str {
-        match w {
-            0 => "blank",
-            1 => "sine",
-            _ => "harm",
+/// Map a crossterm event to (kind, key/mouse) so the event loop can route it.
+pub fn handle_event(app: &mut App, event: CtEvent) -> bool {
+    match event {
+        CtEvent::Key(kv) => {
+            app.handle_key(kv.code, kv.modifiers);
+            false
         }
+        CtEvent::Mouse(me) => {
+            app.handle_mouse(me);
+            false
+        }
+        _ => false,
     }
 }
+
+// ────────────────────────────────────────────── tests ─────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-    use std::sync::Arc;
-    use std::sync::Mutex;
+    use crate::dx7::patch::Patch;
 
-    fn test_app() -> App {
-        let engine = Arc::new(Mutex::new(Engine::new(PRESETS[0].clone())));
-        let midi = Arc::new(Mutex::new(MidiStatus::default()));
-        App::new(engine, midi)
-    }
-
-    fn draw(app: &App) -> usize {
-        let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
-        let frame = terminal.draw(|f| ui(app, f)).unwrap();
-        frame
-            .buffer
-            .content()
-            .iter()
-            .filter(|c| !c.symbol().trim().is_empty())
-            .count()
+    /// App pointed at a dead port: connections are refused immediately,
+    /// so mutation paths exercise the optimistic local update without
+    /// waiting on the server.
+    fn offline_app() -> App {
+        App::new(Client::new("127.0.0.1", 1))
     }
 
     #[test]
-    fn draws_without_panic() {
-        let app = test_app();
-        assert!(draw(&app) > 100, "UI looks empty");
+    fn quit_key_quits() {
+        let mut app = offline_app();
+        app.handle_key(KeyCode::Char('q'), KeyModifiers::NONE);
+        assert!(app.quit);
+    }
+
+    #[test]
+    fn tab_cycles_fields_within_mode() {
+        let mut app = offline_app();
+        app.sel_field = 0;
+        app.handle_key(KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(app.sel_field, 1);
+        app.handle_key(KeyCode::Tab, KeyModifiers::SHIFT);
+        assert_eq!(app.sel_field, 0);
+        app.handle_key(KeyCode::BackTab, KeyModifiers::NONE);
+        assert_eq!(app.sel_field, 13);
+    }
+
+    #[test]
+    fn lfo_mode_cycles_five_fields() {
+        let mut app = offline_app();
+        app.handle_key(KeyCode::Char('l'), KeyModifiers::NONE);
+        assert!(app.lfo_mode);
+        app.sel_lfo = 4;
+        app.handle_key(KeyCode::Tab, KeyModifiers::SHIFT);
+        assert_eq!(app.sel_lfo, 3);
+        app.handle_key(KeyCode::Tab, KeyModifiers::NONE);
+        app.handle_key(KeyCode::Tab, KeyModifiers::NONE);
+        app.handle_key(KeyCode::Tab, KeyModifiers::NONE);
+        app.handle_key(KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(app.sel_lfo, 2); // wrapped 3->4->0->1->2
+    }
+
+    #[test]
+    fn optimistic_adjust_updates_local_patch() {
+        let mut app = offline_app();
+        app.sel_op = 0;
+        app.sel_field = 3; // Rate 1 · A — range 0..=99
+        app.patch.operators[0].rate1 = 0;
+        // A handful of cranks must move the local patch, not just the server.
+        for _ in 0..10 {
+            app.handle_key(KeyCode::Right, KeyModifiers::NONE);
+        }
+        let op = &app.patch.operators[0];
+        assert_eq!(field_get(op, 3), 10);
+    }
+
+    #[test]
+    fn optimistic_adjust_clamps_to_range() {
+        let mut app = offline_app();
+        app.sel_op = 0;
+        app.sel_field = 3; // Rate 1 · A — range 0..=99
+        app.patch.operators[0].rate1 = 98;
+        // 6 cranks must land at 99, never above.
+        for _ in 0..6 {
+            app.handle_key(KeyCode::Right, KeyModifiers::NONE);
+        }
+        let op = &app.patch.operators[0];
+        assert_eq!(field_get(op, 3), 99);
+    }
+
+    #[test]
+    fn preset_cycle_loads_static_preset_locally() {
+        let mut app = offline_app();
+        app.handle_key(KeyCode::Char('.'), KeyModifiers::NONE);
+        assert_eq!(app.preset_index, Some(1));
+        assert_eq!(app.patch.name, PRESETS[1].name);
+        app.handle_key(KeyCode::Char(','), KeyModifiers::NONE);
+        assert_eq!(app.preset_index, Some(0));
+        assert_eq!(app.patch.name, PRESETS[0].name);
+    }
+
+    #[test]
+    fn lfo_toggle_opens_lfo_mode() {
+        let mut app = offline_app();
+        app.handle_key(KeyCode::Char('l'), KeyModifiers::NONE);
+        assert!(app.lfo_mode);
+        app.patch.lfo_speed = 30;
+        // Arrows now adjust LFO fields, not operator fields.
+        app.handle_key(KeyCode::Right, KeyModifiers::NONE);
+        assert_eq!(app.patch.lfo_speed, 31);
+    }
+
+    #[test]
+    fn save_prompt_opens_and_cancels() {
+        let mut app = offline_app();
+        app.handle_key(KeyCode::Char('s'), KeyModifiers::NONE);
+        assert!(matches!(app.prompt, Some(Prompt::Save { .. })));
+        app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.prompt.is_none());
+        assert_eq!(app.message, "cancelled");
     }
 
     #[test]
     fn digit_selects_operator() {
-        let mut app = test_app();
-        app.handle_key(KeyCode::Char('4'), KeyModifiers::empty());
-        assert_eq!(app.sel_op, 3);
-        app.handle_key(KeyCode::Char('6'), KeyModifiers::empty());
+        let mut app = offline_app();
+        app.handle_key(KeyCode::Char('3'), KeyModifiers::NONE);
+        assert_eq!(app.sel_op, 2);
+        app.handle_key(KeyCode::Char('6'), KeyModifiers::NONE);
         assert_eq!(app.sel_op, 5);
-        app.handle_key(KeyCode::Char('1'), KeyModifiers::empty());
-        assert_eq!(app.sel_op, 0);
+        app.handle_key(KeyCode::Char('7'), KeyModifiers::NONE);
+        assert_eq!(app.sel_op, 5); // clamped to 5
     }
 
     #[test]
-    fn tab_cycles_fields() {
-        let mut app = test_app();
-        for _ in 0..OP_FIELDS.len() {
-            app.handle_key(KeyCode::Tab, KeyModifiers::empty());
-        }
-        assert_eq!(app.sel_field, 0);
-        app.handle_key(KeyCode::Tab, KeyModifiers::empty());
-        assert_eq!(app.sel_field, 1);
-        app.handle_key(KeyCode::BackTab, KeyModifiers::empty());
-        assert_eq!(app.sel_field, 0);
-    }
-
-    #[test]
-    fn arrows_adjust_selected_field() {
-        let mut app = test_app();
-        // OP1 coarse starts at 1 (preset E.PIANO 1).
-        let coarse = |app: &App| app.engine.lock().unwrap().current_patch().operators[0].freq_coarse;
-        let before = coarse(&app);
-        app.handle_key(KeyCode::Right, KeyModifiers::empty());
-        assert_eq!(coarse(&app), before + 1);
-        app.handle_key(KeyCode::Up, KeyModifiers::empty()); // +5
-        assert_eq!(coarse(&app), before + 6);
-        app.handle_key(KeyCode::Down, KeyModifiers::empty()); // -5
-        assert_eq!(coarse(&app), before + 1);
-    }
-
-    #[test]
-    fn algorithm_brackets() {
-        let mut app = test_app();
-        let before = app.engine.lock().unwrap().current_patch().algorithm;
-        app.handle_key(KeyCode::Char(']'), KeyModifiers::empty());
-        assert_eq!(app.engine.lock().unwrap().current_patch().algorithm, before + 1);
-        app.handle_key(KeyCode::Char('['), KeyModifiers::empty());
-        assert_eq!(app.engine.lock().unwrap().current_patch().algorithm, before);
-    }
-
-    #[test]
-    fn volume_keys() {
-        let mut app = test_app();
-        let before = app.engine.lock().unwrap().current_patch().volume;
-        app.handle_key(KeyCode::Char('+'), KeyModifiers::empty());
-        assert_eq!(app.engine.lock().unwrap().current_patch().volume, before + 5);
-        app.handle_key(KeyCode::Char('-'), KeyModifiers::empty());
-        assert_eq!(app.engine.lock().unwrap().current_patch().volume, before);
-    }
-
-    #[test]
-    fn preset_cycling() {
-        let mut app = test_app();
-        assert_eq!(app.engine.lock().unwrap().current_patch().name, PRESETS[0].name);
-        app.handle_key(KeyCode::Char('.'), KeyModifiers::empty());
-        assert_eq!(app.engine.lock().unwrap().current_patch().name, PRESETS[1].name);
-        app.handle_key(KeyCode::Char(','), KeyModifiers::empty());
-        assert_eq!(app.engine.lock().unwrap().current_patch().name, PRESETS[0].name);
-        app.handle_key(KeyCode::Char(','), KeyModifiers::empty());
-        assert_eq!(app.engine.lock().unwrap().current_patch().name, PRESETS[PRESETS.len() - 1].name);
-    }
-
-    #[test]
-    fn lfo_mode_adjusts_lfo() {
-        let mut app = test_app();
-        app.handle_key(KeyCode::Char('l'), KeyModifiers::empty());
-        assert!(app.lfo_mode);
-        let before = app.engine.lock().unwrap().current_patch().lfo_speed;
-        app.handle_key(KeyCode::Right, KeyModifiers::empty());
-        assert_eq!(app.engine.lock().unwrap().current_patch().lfo_speed, before + 1);
-        app.handle_key(KeyCode::Char('l'), KeyModifiers::empty());
-        assert!(!app.lfo_mode);
-    }
-
-    #[test]
-    fn save_prompt_is_editable() {
-        let mut app = test_app();
-        let base = sanitize_name(&PRESETS[0].name);
-        app.handle_key(KeyCode::Char('s'), KeyModifiers::empty());
-        // Backspace edits the prefilled name.
-        app.handle_key(KeyCode::Backspace, KeyModifiers::empty());
-        match &app.prompt {
-            Some(Prompt::Save { file }) => assert_eq!(file, &base[..base.len() - 1]),
-            _ => panic!("expected save prompt"),
-        }
-        // Typing appends.
-        app.handle_key(KeyCode::Char('7'), KeyModifiers::empty());
-        match &app.prompt {
-            Some(Prompt::Save { file }) => assert!(file.ends_with('7')),
-            _ => panic!("expected save prompt"),
-        }
-        // Escape cancels without writing anything.
-        app.handle_key(KeyCode::Esc, KeyModifiers::empty());
-        assert!(app.prompt.is_none());
-    }
-
-    #[test]
-    fn load_prompt_cancel() {
-        let mut app = test_app();
-        app.handle_key(KeyCode::Char('o'), KeyModifiers::empty());
-        assert!(matches!(app.prompt, Some(Prompt::Load { .. })));
-        app.handle_key(KeyCode::Esc, KeyModifiers::empty());
-        assert!(app.prompt.is_none());
-    }
-
-    #[test]
-    fn audition_and_release() {
-        let mut app = test_app();
-        app.audition_hold = Duration::ZERO;
-        app.handle_key(KeyCode::Char('r'), KeyModifiers::empty());
-        assert_eq!(app.engine.lock().unwrap().active_voices(), 1);
-        app.tick();
-        // After the hold elapsed, the note was released: no key held anymore.
-        assert!(app.audition.is_none());
-        assert!(!app.engine.lock().unwrap().any_held());
-    }
-
-    #[test]
-    fn sanitize_names() {
-        assert_eq!(sanitize_name("E.PIANO 1"), "E_PIANO_1");
-        assert_eq!(sanitize_name("  hello  "), "HELLO");
-        assert_eq!(sanitize_name("..."), "PATCH");
-    }
-
-    #[test]
-    fn draw_with_prompt_overlay() {
-        let mut app = test_app();
-        app.handle_key(KeyCode::Char('o'), KeyModifiers::empty());
-        assert!(draw(&app) > 100);
+    fn feedback_and_volume_update_local_patch() {
+        let mut app = offline_app();
+        let v0 = app.patch.volume;
+        app.handle_key(KeyCode::Char('+'), KeyModifiers::NONE);
+        assert_eq!(app.patch.volume, v0 + 5);
+        app.handle_key(KeyCode::Char('f'), KeyModifiers::NONE);
+        assert_eq!(app.patch.feedback, 2); // 3 -> 2
+        app.handle_key(KeyCode::Char('F'), KeyModifiers::NONE);
+        assert_eq!(app.patch.feedback, 3);
     }
 }

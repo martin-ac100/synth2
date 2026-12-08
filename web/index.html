@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>SYNTH2 · DX7-style FM Synthesizer</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<!-- ====================================================== shell ======== -->
+<div class="shell">
+  <div class="shell-screws" aria-hidden="true"></div>
+
+  <header class="brand">
+    <div class="brand-mark">◆</div>
+    <div class="brand-name">
+      <strong>SYNTH2</strong>
+      <span>DX7‑style FM synthesis</span>
+    </div>
+    <div class="brand-ports" id="ports">ports 0</div>
+  </header>
+
+  <main class="panel">
+    <!-- ===================================================== LCD + display -->
+    <section class="lcd-section">
+      <div class="lcd" id="lcd">
+        <div class="lcd-top">
+          <span id="lcd-patch">E.PIANO 1</span>
+          <span id="lcd-preset">PRESET 1</span>
+        </div>
+        <div class="lcd-mid">
+          <span id="lcd-algo">ALG 17</span>
+          <span id="lcd-fb">FB 3</span>
+          <span id="lcd-vol">VOL 75</span>
+        </div>
+        <div class="lcd-bottom">
+          <span id="lcd-event">ready</span>
+          <span id="lcd-voices">0 voices</span>
+        </div>
+        <canvas id="lcd-envelope" width="300" height="56" aria-label="Envelope graph"></canvas>
+      </div>
+    </section>
+
+    <!-- ==================================================== operators ==== -->
+    <section class="ops-section" aria-label="Operators">
+      <h3 class="section-title">Operators</h3>
+      <ol class="ops-list" id="ops-list">
+        <!-- 6 operator rows, populated by app.js -->
+      </ol>
+    </section>
+
+    <!-- ===================================================== editor ====== -->
+    <section class="editor-section" aria-label="Editor">
+      <h3 class="section-title">Edit</h3>
+      <div id="editor-body" class="editor-body">
+        <div class="edit-field" id="editor-field">
+          <div class="edit-field-name" id="editor-field-name">Freq Coarse</div>
+          <div class="edit-field-value" id="editor-field-value">1</div>
+          <div class="edit-field-bar"><span id="editor-bar"></span></div>
+          <div class="edit-field-hint" id="editor-field-hint">←/→ or scroll to adjust</div>
+        </div>
+        <div class="edit-knob" id="edit-knob" title="drag or wheel to adjust">
+          <div class="knob-ring"></div>
+          <div class="knob-indicator" id="knob-indicator"></div>
+        </div>
+        <div class="edit-controls">
+          <button id="prev-op" title="Previous operator (Tab)">←</button>
+          <button id="next-op" title="Next operator (Tab)">→</button>
+          <button id="prev-field" title="Previous field">↑</button>
+          <button id="next-field" title="Next field">↓</button>
+        </div>
+      </div>
+      <div class="edit-presets">
+        <button id="algo-prev" title="Algorithm − 1">ALG ◄</button>
+        <button id="algo-next2" title="Algorithm + 1">►</button>
+        <button id="vol-down" title="Volume −5">VOL −</button>
+        <button id="vol-up" title="Volume +5">VOL +</button>
+      </div>
+    </section>
+
+    <!-- ==================================================== transport ==== -->
+    <section class="transport-section" aria-label="Transport">
+      <button id="preset-prev" title="Previous preset">◀ PRESET</button>
+      <button id="preset-next" title="Next preset">PRESET ▶</button>
+      <button id="audition" class="audition-btn" title="Audition note">AUDITION</button>
+      <button id="all-notes-off" title="Release all notes">ALL NOTES OFF</button>
+      <button id="save" title="Save patch">SAVE</button>
+      <button id="load" title="Load patch from disk">LOAD</button>
+    </section>
+
+    <!-- ==================================================== keyboard ===== -->
+    <section class="keyboard-section" aria-label="Keyboard">
+      <div id="keyboard" class="keyboard" role="group" aria-label="Piano keys"></div>
+      <div class="keyboard-hint" id="keyboard-hint">Play with mouse, touch, or computer keyboard (A–K = 2 octaves, Shift for 2nd octave)</div>
+    </section>
+  </main>
+</div>
+
+<!-- confirm modal -->
+<div id="modal-backdrop" hidden>
+  <div id="modal" role="dialog" aria-modal="true">
+    <div class="modal-title" id="modal-title">SAVE PATCH</div>
+    <input id="modal-input" type="text" autocomplete="off" spellcheck="false">
+    <div class="modal-actions">
+      <button id="modal-cancel">Cancel</button>
+      <button id="modal-ok" class="modal-ok">OK</button>
+    </div>
+  </div>
+</div>
+
+<script src="/app.js"></script>
+</body>
+</html>

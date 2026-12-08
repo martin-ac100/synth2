@@ -1,0 +1,534 @@
+//! synth2-server: the audio/MIDI/synthesis backend.
+//!
+//! Owns the engine, MIDI input and the PipeWire/ALSA audio stream, and
+//! serves the GUI and a JSON API over HTTP so the Rust TUI (and any other
+//! client) can drive the synth over `127.0.0.1`.
+//!
+//! No frontend code lives here: the GUI assets are embedded strings served
+//! at classic paths, and all state mutations go through JSON POSTs.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use axum::extract::State;
+use axum::http::{header, StatusCode};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::dx7::patch::{Patch, PRESETS};
+use crate::edit::{field_set, lfo_set, sanitize_name};
+use crate::engine::Engine;
+use crate::midi::{connect_hardware, create_virtual_port, MidiStatus};
+
+/// The HTML/CSS/JS frontend for the GUI. Embedded at compile time so the
+/// binary is self-contained.
+const INDEX_HTML: &str = include_str!("../web/index.html");
+const INDEX_CSS: &str = include_str!("../web/style.css");
+const INDEX_JS: &str = include_str!("../web/app.js");
+
+// ---------------------------------------------------------------- state ---
+
+/// Shared server state. The engine is wrapped in a mutex; axum handlers
+/// lock it briefly and never hold it across an `.await`.
+pub struct AppState {
+    pub engine: Arc<Mutex<Engine>>,
+    pub midi: Arc<Mutex<MidiStatus>>,
+    pub device: String,
+    /// Directory where user-saved patches live.
+    pub patches_dir: PathBuf,
+    /// Preset index of the currently loaded patch (by name), if any.
+    pub preset_index: Mutex<Option<usize>>,
+}
+
+impl AppState {
+    pub fn new(engine: Arc<Mutex<Engine>>, midi: Arc<Mutex<MidiStatus>>, device: String) -> Self {
+        Self {
+            engine,
+            midi,
+            device,
+            patches_dir: PathBuf::from("patches"),
+            preset_index: Mutex::new(None),
+        }
+    }
+
+    /// Snapshot of the full state, used by `GET /api/state`.
+    pub fn state_json(&self) -> Value {
+        let eng = self.engine.lock().unwrap();
+        let patch = eng.current_patch();
+        let voices = eng.active_voices();
+        drop(eng);
+        let midi = self.midi.lock().unwrap().clone();
+        let preset_index = self.preset_index.lock().unwrap().unwrap_or(usize::MAX);
+        json!({
+            "patch": patch,
+            "voices": voices,
+            "events": midi.events,
+            "last_event": midi.last,
+            "last_at": midi.last_at,
+            "device": self.device,
+            "ports": midi.ports.len(),
+            "presets": PRESETS
+                .iter()
+                .enumerate()
+                .map(|(i, p)| json!({ "index": i, "name": p.name }))
+                .collect::<Vec<_>>(),
+            "preset_index": if preset_index == usize::MAX { Value::Null } else { json!(preset_index) },
+        })
+    }
+
+    fn set_preset_index(&self, index: Option<usize>) {
+        *self.preset_index.lock().unwrap() = index;
+    }
+}
+
+// ------------------------------------------------------------- handlers ---
+
+/// GET / — serve the DX7-style GUI.
+async fn index() -> impl IntoResponse {
+    Html(INDEX_HTML)
+}
+
+async fn style() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        INDEX_CSS,
+    )
+}
+
+async fn app_js() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        INDEX_JS,
+    )
+}
+
+/// GET /api/state — full state snapshot (patch, voice count, events, etc.).
+async fn api_state(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(state.state_json())
+}
+
+/// GET /api/status — small status-only payload for lightweight clients.
+async fn api_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let eng = state.engine.lock().unwrap();
+    let voices = eng.active_voices();
+    let patch = eng.current_patch();
+    drop(eng);
+    let midi = state.midi.lock().unwrap().clone();
+    let preset_index = state.preset_index.lock().unwrap().unwrap_or(usize::MAX);
+    Json(json!({
+        "voices": voices,
+        "events": midi.events,
+        "last_event": midi.last,
+        "events_active": midi.last_at,
+        "patch_name": patch.name,
+        "algorithm": patch.algorithm,
+        "feedback": patch.feedback,
+        "volume": patch.volume,
+        "lfo_speed": patch.lfo_speed,
+        "lfo_delay": patch.lfo_delay,
+        "lfo_amd": patch.lfo_amd,
+        "lfo_pmd": patch.lfo_pmd,
+        "lfo_wave": patch.lfo_wave,
+        "device": state.device,
+        "ports": midi.ports.len(),
+        "preset_index": if preset_index == usize::MAX { Value::Null } else { json!(preset_index) },
+    }))
+}
+
+/// POST /api/patch — apply a partial patch. Fields absent from the body are
+/// left unchanged. Applied to the CURRENT patch (which is also what the GUI
+/// polls).
+#[derive(Deserialize)]
+struct PatchPatchRequest {
+    name: Option<String>,
+    algorithm: Option<u8>,
+    feedback: Option<u8>,
+    lfo_speed: Option<u8>,
+    lfo_delay: Option<u8>,
+    lfo_amd: Option<u8>,
+    lfo_pmd: Option<u8>,
+    lfo_wave: Option<u8>,
+    volume: Option<u8>,
+}
+
+async fn api_patch(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<PatchPatchRequest>,
+) -> impl IntoResponse {
+    let mut eng = state.engine.lock().unwrap();
+    let mut patch = eng.current_patch();
+    if let Some(v) = body.name {
+        patch.name = v;
+    }
+    if let Some(v) = body.algorithm {
+        patch.algorithm = v;
+    }
+    if let Some(v) = body.feedback {
+        patch.feedback = v;
+    }
+    if let Some(v) = body.lfo_speed {
+        patch.lfo_speed = v;
+    }
+    if let Some(v) = body.lfo_delay {
+        patch.lfo_delay = v;
+    }
+    if let Some(v) = body.lfo_amd {
+        patch.lfo_amd = v;
+    }
+    if let Some(v) = body.lfo_pmd {
+        patch.lfo_pmd = v;
+    }
+    if let Some(v) = body.lfo_wave {
+        patch.lfo_wave = v;
+    }
+    if let Some(v) = body.volume {
+        patch.volume = v;
+    }
+    patch.sanitize();
+    eng.apply_patch(patch.clone());
+    drop(eng);
+    state.set_preset_index(None);
+    Json(json!({ "ok": true, "patch": patch }))
+}
+
+/// POST /api/operator — set one operator field. `field` accepts either the
+/// numeric index (0..=13) or a name ("freq_coarse", "level2", ...).
+#[derive(Deserialize)]
+struct OperatorEditRequest {
+    op: usize,
+    #[serde(rename = "field")]
+    field: Option<Value>,
+    #[serde(rename = "field_i")]
+    field_idx: Option<usize>,
+    value: i32,
+}
+
+fn operator_field_index(field: &Value) -> Option<usize> {
+    match field {
+        Value::Number(n) => n.as_u64().map(|v| v as usize),
+        Value::String(s) => match s.as_str() {
+            "freq_coarse" => Some(0),
+            "freq_fine" => Some(1),
+            "detune" => Some(2),
+            "rate1" | "rate_a" => Some(3),
+            "rate2" | "rate_d" => Some(4),
+            "rate3" | "rate_s" => Some(5),
+            "rate4" | "rate_r" => Some(6),
+            "level1" => Some(7),
+            "level2" => Some(8),
+            "level3" => Some(9),
+            "level4" => Some(10),
+            "velocity" => Some(11),
+            "ams" => Some(12),
+            "waveform" => Some(13),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+async fn api_operator(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<OperatorEditRequest>,
+) -> Response {
+    let field = body.field.and_then(|f| operator_field_index(&f)).or(body.field_idx);
+    let Some(field) = field else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "field: unknown (numeric 0..=13 or name)" }))).into_response();
+    };
+    if field >= crate::edit::OP_FIELDS.len() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "field: must be 0..=13" }))).into_response();
+    }
+    if body.op >= crate::dx7::patch::NUM_OPS {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "op: must be 0..=5" }))).into_response();
+    }
+    let mut eng = state.engine.lock().unwrap();
+    let mut patch = eng.current_patch();
+    {
+        let op = &mut patch.operators[body.op];
+        field_set(op, field, body.value);
+    }
+    patch.sanitize();
+    eng.apply_patch(patch.clone());
+    drop(eng);
+    state.set_preset_index(None);
+    Json(json!({ "ok": true, "patch": patch })).into_response()
+}
+
+/// POST /api/lfo — set one LFO field.
+#[derive(Deserialize)]
+struct LfoEditRequest {
+    #[serde(rename = "field")]
+    field: Option<Value>,
+    #[serde(rename = "field_i")]
+    field_idx: Option<usize>,
+    value: i32,
+}
+
+fn lfo_field_index(field: &Value) -> Option<usize> {
+    match field {
+        Value::Number(n) => n.as_u64().map(|v| v as usize),
+        Value::String(s) => match s.as_str() {
+            "speed" | "lfo_speed" => Some(0),
+            "delay" | "lfo_delay" => Some(1),
+            "amd" | "lfo_amd" => Some(2),
+            "pmd" | "lfo_pmd" => Some(3),
+            "wave" | "lfo_wave" => Some(4),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+async fn api_lfo(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<LfoEditRequest>,
+) -> Response {
+    let field = body.field.and_then(|f| lfo_field_index(&f)).or(body.field_idx);
+    let Some(field) = field else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "field: unknown (numeric 0..=4 or name)" }))).into_response();
+    };
+    if field >= crate::edit::LFO_FIELDS.len() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "field: must be 0..=4" }))).into_response();
+    }
+    let mut eng = state.engine.lock().unwrap();
+    let mut patch = eng.current_patch();
+    lfo_set(&mut patch, field, body.value);
+    patch.sanitize();
+    eng.apply_patch(patch.clone());
+    drop(eng);
+    state.set_preset_index(None);
+    Json(json!({ "ok": true, "patch": patch })).into_response()
+}
+
+/// POST /api/preset — load a built-in preset by index.
+#[derive(Deserialize)]
+struct PresetRequest {
+    index: usize,
+}
+
+async fn api_preset(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<PresetRequest>,
+) -> Response {
+    let Some(preset) = PRESETS.get(body.index) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "unknown preset index" }))).into_response();
+    };
+    let preset = preset.clone();
+    let mut eng = state.engine.lock().unwrap();
+    eng.apply_patch(preset.clone());
+    drop(eng);
+    state.set_preset_index(Some(body.index));
+    Json(json!({ "ok": true, "patch": preset })).into_response()
+}
+
+/// POST /api/note — note on/off. `on` defaults to true.
+#[derive(Deserialize)]
+struct NoteRequest {
+    note: u8,
+    velocity: Option<u8>,
+    on: Option<bool>,
+}
+
+async fn api_note(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<NoteRequest>,
+) -> impl IntoResponse {
+    let mut eng = state.engine.lock().unwrap();
+    if body.on.unwrap_or(true) {
+        eng.note_on(body.note, body.velocity.unwrap_or(100));
+    } else {
+        eng.note_off(body.note);
+    }
+    drop(eng);
+    Json(json!({ "ok": true }))
+}
+
+/// POST /api/audition — play a 250ms audition note (C4, vel 100).
+async fn api_audition(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let engine = state.engine.clone();
+    tokio::spawn(async move {
+        {
+            let mut eng = engine.lock().unwrap();
+            eng.note_on(60, 100);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        {
+            let mut eng = engine.lock().unwrap();
+            eng.note_off(60);
+        }
+    });
+    Json(json!({ "ok": true }))
+}
+
+/// POST /api/all-notes-off
+async fn api_all_notes_off(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let mut eng = state.engine.lock().unwrap();
+    eng.all_notes_off();
+    drop(eng);
+    Json(json!({ "ok": true }))
+}
+
+/// POST /api/save — persist the current patch to `patches/<name>.json`.
+#[derive(Deserialize)]
+struct NameRequest {
+    name: Option<String>,
+}
+
+async fn api_save(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<NameRequest>,
+) -> impl IntoResponse {
+    let name = body.name.unwrap_or_default();
+    let name = if name.trim().is_empty() {
+        state.engine.lock().unwrap().current_patch().name
+    } else {
+        name
+    };
+    let file = sanitize_name(&name);
+    let patch = state.engine.lock().unwrap().current_patch();
+    let result = (|| -> Result<(), String> {
+        std::fs::create_dir_all(&state.patches_dir).map_err(|e| e.to_string())?;
+        let path = state.patches_dir.join(format!("{file}.json"));
+        let json = serde_json::to_string_pretty(&patch).map_err(|e| e.to_string())?;
+        std::fs::write(&path, json).map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => Json(json!({ "ok": true, "file": format!("patches/{file}.json") })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+/// POST /api/load — load a patch from `patches/<name>.json`.
+async fn api_load(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<NameRequest>,
+) -> impl IntoResponse {
+    let name = body.name.unwrap_or_default();
+    if name.trim().is_empty() {
+        return Json(json!({ "ok": false, "error": "name required" }));
+    }
+    let file = sanitize_name(&name);
+    let path = state.patches_dir.join(format!("{file}.json"));
+    let result = (|| -> Result<Patch, String> {
+        let json = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+        let mut p: Patch = serde_json::from_str(&json).map_err(|e| e.to_string())?;
+        p.sanitize();
+        Ok(p)
+    })();
+    match result {
+        Ok(p) => {
+            let name = p.name.clone();
+            let mut eng = state.engine.lock().unwrap();
+            eng.apply_patch(p.clone());
+            drop(eng);
+            state.set_preset_index(None);
+            Json(json!({ "ok": true, "name": name, "patch": p }))
+        }
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+/// The whole state as a single JSON payload is also useful to the TUI; keep
+/// `AppState::state_json` as the single source of truth for `/api/state`.
+
+/// Build the axum router for the server.
+pub fn build_router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/", get(index))
+        .route("/style.css", get(style))
+        .route("/app.js", get(app_js))
+        .route("/api/state", get(api_state))
+        .route("/api/status", get(api_status))
+        .route("/api/patch", post(api_patch))
+        .route("/api/operator", post(api_operator))
+        .route("/api/lfo", post(api_lfo))
+        .route("/api/preset", post(api_preset))
+        .route("/api/note", post(api_note))
+        .route("/api/audition", post(api_audition))
+        .route("/api/all-notes-off", post(api_all_notes_off))
+        .route("/api/save", post(api_save))
+        .route("/api/load", post(api_load))
+        .route("/api/presets", get(api_presets))
+        .with_state(state)
+}
+
+async fn api_presets() -> impl IntoResponse {
+    Json(presets_json())
+}
+
+/// Build the store for the server: engine + MIDI connections + audio device.
+pub struct RunningServer {
+    pub state: Arc<AppState>,
+    _midi_conns: Vec<crate::midi::MidiInputConnection<crate::midi::MidiHandler>>,
+    _audio: Option<crate::audio::AudioOut>,
+}
+
+pub fn start(
+    patch: Patch,
+) -> (RunningServer, Vec<String>) {
+    let engine = Arc::new(Mutex::new(Engine::new(patch)));
+    let midi_status = Arc::new(Mutex::new(MidiStatus::default()));
+
+    let audio = match crate::audio::start(engine.clone()) {
+        Ok(a) => {
+            println!("synth2-server: audio: {} @ {} Hz", a.device_name, a.sample_rate);
+            Some(a)
+        }
+        Err(e) => {
+            eprintln!("synth2-server: audio unavailable ({e}) — running silent");
+            None
+        }
+    };
+    let device = audio
+        .as_ref()
+        .map(|a| format!("{} @ {}Hz", a.device_name, a.sample_rate))
+        .unwrap_or_else(|| "no audio".into());
+
+    let (mut conns, failed) = connect_hardware(engine.clone(), midi_status.clone());
+    for f in &failed {
+        eprintln!("synth2-server: midi: {f}");
+    }
+    if conns.is_empty() {
+        #[cfg(unix)]
+        match create_virtual_port(engine.clone(), midi_status.clone(), "synth2") {
+            Ok(c) => {
+                conns.push(c);
+                println!("synth2-server: no MIDI inputs found — created virtual port 'synth2'");
+            }
+            Err(e) => eprintln!("synth2-server: virtual MIDI port failed: {e}"),
+        }
+        #[cfg(not(unix))]
+        eprintln!("synth2-server: no MIDI input ports found");
+    } else {
+        println!("synth2-server: midi: {} input port(s)", conns.len());
+    }
+
+    let state = Arc::new(AppState::new(engine, midi_status, device));
+    // Show the matching built-in preset on the GUI when the boot patch is one.
+    let boot_name = state.engine.lock().unwrap().current_patch().name.clone();
+    if let Some(i) = PRESETS.iter().position(|p| p.name == boot_name) {
+        state.set_preset_index(Some(i));
+    }
+    let failed = failed;
+    (
+        RunningServer {
+            state: state.clone(),
+            _midi_conns: conns,
+            _audio: audio,
+        },
+        failed,
+    )
+}
+
+/// Serialize presets for `/api/presets` (kept as a helper for tests).
+pub fn presets_json() -> Vec<Value> {
+    PRESETS
+        .iter()
+        .enumerate()
+        .map(|(i, p)| json!({ "index": i, "name": p.name }))
+        .collect()
+}

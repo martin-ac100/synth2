@@ -1,1 +1,7 @@
 /target
+
+# Generated artifacts (offline renders, saved patches) — keep out of the repo.
+--preset
+note60.wav
+*.wav
+patches/

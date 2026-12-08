@@ -8,7 +8,8 @@
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use midir::{MidiInput, MidiInputConnection};
+use midir::MidiInput;
+pub use midir::MidiInputConnection;
 #[cfg(unix)]
 use midir::ext::VirtualInput;
 

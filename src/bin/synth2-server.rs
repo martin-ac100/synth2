@@ -1,49 +1,51 @@
-//! synth2 — a DX7-style FM software synthesizer.
+//! synth2-server — the synth2 backend.
 //!
-//! MIDI-in from any ALSA/PipeWire MIDI source (hardware ports, or a virtual
-//! port when none exist), authentic 32-algorithm DX7 routing with six
-//! operators per voice, a ratatui TUI for live parameter editing, and audio
-//! output through PipeWire (via the ALSA default device).
+//! Owns the engine, MIDI input and the PipeWire/ALSA audio stream, and
+//! serves the DX7-style HTML GUI plus a JSON API on 127.0.0.1, so the Rust
+//! TUI (synth2-tui) and the web GUI can both drive the synth.
 //!
 //! Usage:
-//!   synth2                     live mode: TUI + MIDI in + audio out
-//!   synth2 --render OUT.wav    offline: render a scripted chord demo to WAV
-//!       [--seconds N]          demo length (default 4)
-//!       [--preset N]           start patch (preset index 0..=6)
-//!       [--patch FILE.json]    start patch from a JSON file
+//!   synth2-server                     live mode: engine + MIDI + audio + GUI
+//!   synth2-server --preset N          start patch (preset index 0..=6)
+//!   synth2-server --patch FILE.json   start patch from a JSON file
+//!   synth2-server --host 127.0.0.1 --port 7777   (defaults as shown)
+//!
+//! Offline CLI modes:
+//!   synth2-server --render OUT.wav  [--seconds N] [--preset N] [--patch FILE.json]
+//!   synth2-server --render-note NOTE [--velocity V] [--seconds N]
+//!                 [--note-off T] [--patch FILE.json] [--outfile FILE.wav]
+//!   synth2-server --export-presets [OUT.json]
 
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
-use crossterm::event::{self, Event};
 use synth2::dx7::patch::{Patch, PRESETS};
 use synth2::engine::Engine;
-use synth2::midi::MidiStatus;
-use synth2::{audio, midi, tui, wav};
+use synth2::server::{build_router, start};
+use synth2::wav;
 
 const SAMPLE_RATE: f32 = 44100.0;
+const DEFAULT_HOST: &str = "127.0.0.1";
+const DEFAULT_PORT: u16 = 7777;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
 
+    // ── Offline CLI modes ────────────────────────────────────────────
     if let Some(pos) = args.iter().position(|a| a == "--export-presets") {
         let out = args.get(pos + 1).cloned().unwrap_or_else(|| "presets.json".into());
         match serde_json::to_string_pretty(&PRESETS.as_slice()) {
             Ok(j) => {
                 if let Err(e) = std::fs::write(&out, j) {
-                    eprintln!("synth2: cannot write {out}: {e}");
+                    eprintln!("synth2-server: cannot write {out}: {e}");
                     std::process::exit(1);
                 }
                 println!("exported {} presets -> {}", PRESETS.len(), out);
             }
-            Err(e) => eprintln!("synth2: preset serialization failed: {e}"),
+            Err(e) => eprintln!("synth2-server: preset serialization failed: {e}"),
         }
         return;
     }
 
     if let Some(pos) = args.iter().position(|a| a == "--render-note") {
-        // Hidden single-note offline render: used for verification and
-        // differential testing against the reference oracle.
         let note: u8 = args.get(pos + 1).and_then(|v| v.parse().ok()).unwrap_or(60);
         let velocity: u8 = flag_f32(&args, "--velocity").map(|v| v as u8).unwrap_or(100);
         let seconds = flag_f32(&args, "--seconds").unwrap_or(2.5);
@@ -62,10 +64,8 @@ fn main() {
         return;
     }
 
-    if let Err(e) = live(&args) {
-        eprintln!("synth2: {e}");
-        std::process::exit(1);
-    }
+    // ── Live server mode ──────────────────────────────────────────────
+    live(&args);
 }
 
 /// Parse `--flag value` from the argument list.
@@ -88,21 +88,21 @@ fn start_patch(args: &[String]) -> Patch {
                     p.sanitize();
                     return p;
                 }
-                Err(e) => eprintln!("synth2: bad patch file {file}: {e}"),
+                Err(e) => eprintln!("synth2-server: bad patch file {file}: {e}"),
             },
-            Err(e) => eprintln!("synth2: cannot read {file}: {e}"),
+            Err(e) => eprintln!("synth2-server: cannot read {file}: {e}"),
         }
     }
     if let Some(n) = flag(args, "--preset").and_then(|v| v.parse::<usize>().ok()) {
         if let Some(p) = PRESETS.get(n) {
             return p.clone();
         }
-        eprintln!("synth2: preset {n} out of range (0..={})", PRESETS.len() - 1);
+        eprintln!("synth2-server: preset {n} out of range (0..={})", PRESETS.len() - 1);
     }
     PRESETS[0].clone()
 }
 
-// ---------------------------------------------------------- offline mode ---
+// ────────────────────────────────────────────────────────── offline ---
 
 /// Render a scripted chord progression offline and write a 16-bit WAV.
 fn offline_render(path: &str, seconds: f32, patch: Patch) {
@@ -144,7 +144,7 @@ fn offline_render(path: &str, seconds: f32, patch: Patch) {
 
     let stats = wav::Stats::compute(&samples);
     if let Err(e) = wav::write_wav(path, &samples, SAMPLE_RATE as u32) {
-        eprintln!("synth2: cannot write {path}: {e}");
+        eprintln!("synth2-server: cannot write {path}: {e}");
         std::process::exit(1);
     }
     println!(
@@ -182,7 +182,7 @@ fn offline_render_note(path: &str, note: u8, velocity: u8, seconds: f32, note_of
     }
     let stats = wav::Stats::compute(&samples);
     if let Err(e) = wav::write_wav(path, &samples, SAMPLE_RATE as u32) {
-        eprintln!("synth2: cannot write {path}: {e}");
+        eprintln!("synth2-server: cannot write {path}: {e}");
         std::process::exit(1);
     }
     println!(
@@ -190,84 +190,48 @@ fn offline_render_note(path: &str, note: u8, velocity: u8, seconds: f32, note_of
         seconds, path, stats.peak, stats.rms, stats.clipped
     );
 }
-// ------------------------------------------------------------- live mode ---
 
-/// Run the live synthesizer: audio out, MIDI in, TUI.
-fn live(args: &[String]) -> Result<(), String> {
+// ──────────────────────────────────────────────────────────── live ---
+
+/// Run the live synth server: engine + MIDI in + audio out + HTTP API + GUI.
+fn live(args: &[String]) {
     let patch = start_patch(args);
-    let engine = Arc::new(Mutex::new(Engine::new(patch)));
-    let midi_status = Arc::new(Mutex::new(MidiStatus::default()));
+    let host = flag(args, "--host").unwrap_or_else(|| DEFAULT_HOST.into());
+    let port = flag(args, "--port")
+        .and_then(|v| v.parse::<u16>().ok())
+        .unwrap_or(DEFAULT_PORT);
 
-    // Audio output (ALSA default device -> PipeWire via pipewire-alsa).
-    let audio = match audio::start(engine.clone()) {
-        Ok(a) => {
-            println!(
-                "synth2: audio: {} @ {} Hz",
-                a.device_name, a.sample_rate
-            );
-            Some(a)
-        }
-        Err(e) => {
-            eprintln!("synth2: audio unavailable ({e}) — running silent");
-            None
-        }
-    };
-    let device = audio
-        .as_ref()
-        .map(|a| format!("{} @ {}Hz", a.device_name, a.sample_rate))
-        .unwrap_or_else(|| "no audio".into());
+    let (running, _failed) = start(patch);
 
-    // MIDI input: every hardware port; if none exist, expose a virtual port
-    // so other applications can play the synth.
-    let (mut conns, failed) = midi::connect_hardware(engine.clone(), midi_status.clone());
-    for f in &failed {
-        eprintln!("synth2: midi: {f}");
-    }
-    if conns.is_empty() {
-        #[cfg(unix)]
-        match midi::create_virtual_port(engine.clone(), midi_status.clone(), "synth2") {
-            Ok(c) => {
-                conns.push(c);
-                println!("synth2: no MIDI inputs found — created virtual port 'synth2' (play it from any application)");
-            }
-            Err(e) => eprintln!("synth2: virtual MIDI port failed: {e}"),
-        }
-        #[cfg(not(unix))]
-        println!("synth2: no MIDI input ports found");
-    } else {
-        println!("synth2: midi: {} input port(s)", conns.len());
-    }
+    let state = running.state.clone();
+    let router = build_router(state);
 
-    // TUI.
-    let mut app = tui::App::new(engine.clone(), midi_status.clone());
-    app.device = device;
-    ratatui::run(|terminal| {
-        let mut last_draw = std::time::Instant::now();
-        loop {
-            if app.quit {
-                break;
-            }
-            let has_event = event::poll(Duration::from_millis(33)).unwrap_or(false);
-            if has_event {
-                if let Ok(Event::Key(kv)) = event::read() {
-                    app.handle_key(kv.code, kv.modifiers);
-                }
-            }
-            app.tick();
-            if last_draw.elapsed() >= Duration::from_millis(33) {
-                if terminal.draw(|f| tui::ui(&app, f)).is_err() {
-                    break;
-                }
-                last_draw = std::time::Instant::now();
-            }
-        }
+    let addr = format!("{host}:{port}");
+    println!("synth2-server: http://{addr}");
+    println!("synth2-server: GUI: http://{addr}/  (TUI: synth2-tui)");
+
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let result = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind(&addr)
+            .await
+            .map_err(|e| format!("cannot bind {addr}: {e}"))?;
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async {
+                let _ = tokio::signal::ctrl_c().await;
+                println!("\nsynth2-server: shutting down");
+            })
+            .await
+            .map_err(|e| format!("serve: {e}"))
     });
 
-    // Keep streams alive until the TUI exits; dropping them here stops audio
-    // and MIDI cleanly.
-    drop(audio);
-    drop(conns);
-    Ok(())
+    // Keep engine, audio and MIDI alive for the whole serve; dropping the
+    // running handle stops audio/MIDI cleanly when the server exits.
+    drop(running);
+
+    if let Err(e) = result {
+        eprintln!("synth2-server: {e}");
+        std::process::exit(1);
+    }
 }
 
 #[cfg(test)]
@@ -276,19 +240,19 @@ mod tests {
 
     #[test]
     fn start_patch_defaults_to_first_preset() {
-        let args: Vec<String> = vec!["synth2".into()];
+        let args: Vec<String> = vec!["synth2-server".into()];
         assert_eq!(start_patch(&args).name, PRESETS[0].name);
     }
 
     #[test]
     fn start_patch_preset_flag() {
-        let args: Vec<String> = vec!["synth2".into(), "--preset".into(), "2".into()];
+        let args: Vec<String> = vec!["synth2-server".into(), "--preset".into(), "2".into()];
         assert_eq!(start_patch(&args).name, PRESETS[2].name);
     }
 
     #[test]
     fn offline_render_produces_audible_wav() {
-        let path = std::env::temp_dir().join("synth2_main_test.wav");
+        let path = std::env::temp_dir().join("synth2_server_test.wav");
         let path_str = path.to_str().unwrap();
         offline_render(path_str, 2.0, PRESETS[0].clone());
         let bytes = std::fs::read(path_str).unwrap();
@@ -303,9 +267,7 @@ mod tests {
             peak = peak.max(s.abs());
         }
         assert!(peak > 100, "expected audible content, got peak {peak}");
-        // Regression guard: the tail must be audible too. A copy-indexing bug
-        // (frames vs interleaved stereo samples) once wrote every block at
-        // half the wrong offset, silently zeroing the second half of the file.
+        // Regression guard: the tail must be audible too.
         let tail = 44 + (bytes.len() - 44) - 8192;
         let mut tail_peak = 0i16;
         for chunk in bytes[tail..].chunks_exact(2) {
