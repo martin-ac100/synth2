@@ -6,18 +6,24 @@
 //! appears in the PipeWire graph without needing cpal's pipewire feature
 //! (which requires libclang to build).
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{BufferSize, Device, Stream, StreamConfig, default_host};
+use cpal::{BufferSize, Device, ErrorKind, Stream, StreamConfig, default_host};
 
 use crate::engine::Engine;
 
 /// Preferred output sample rate.
 pub const TARGET_SAMPLE_RATE: u32 = 44100;
-/// Preferred fixed buffer size in frames (low latency, stable).
-pub const BUFFER_FRAMES: u32 = 512;
+/// Preferred fixed buffer size in frames. 1024 frames @ 44.1 kHz gives the
+/// render callback a ~23 ms budget: still low latency for playing, but wide
+/// enough headroom that scheduler jitter or a momentarily contended engine
+/// lock cannot turn into an ALSA/PipeWire underrun (xrun).
+pub const BUFFER_FRAMES: u32 = 1024;
+/// How many xruns between repeated log lines after the first one.
+const XRUN_LOG_EVERY: u64 = 25;
 /// How long stream construction may block before failing.
 const CONSTRUCT_TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -31,7 +37,7 @@ pub struct AudioOut {
 
 /// Build and start an output stream rendering `engine`.
 ///
-/// Tries the ideal config (stereo, 44.1 kHz, fixed 512-frame buffer) and
+/// Tries the ideal config (stereo, 44.1 kHz, fixed 1024-frame buffer) and
 /// falls back to the device's default configuration if that is unsupported.
 pub fn start(engine: Arc<Mutex<Engine>>) -> Result<AudioOut, String> {
     let host = default_host();
@@ -88,6 +94,9 @@ fn build_stream(
     let sample_rate = cfg.sample_rate;
     // Scratch buffer owned by the callback (one per stream).
     let mut scratch: Vec<f32> = Vec::new();
+    // Xrun counter for throttled logging (cpal recovers the stream itself).
+    let xruns = Arc::new(AtomicU64::new(0));
+    let xruns_log = xruns.clone();
 
     device
         .build_output_stream::<f32, _, _>(
@@ -97,20 +106,24 @@ fn build_stream(
                 if frames == 0 {
                     return;
                 }
-                // Render mono-upmixed stereo into the scratch buffer.
-                if scratch.len() < frames * 2 {
-                    scratch.resize(frames * 2, 0.0);
-                }
-                let mut eng = match engine.lock() {
+                // Never block the audio thread: if a control thread (HTTP
+                // handler, MIDI) momentarily holds the engine, emit silence
+                // for this period instead of stalling the stream, which is
+                // what turns a small contention blip into an underrun.
+                // (Also covers a poisoned engine: same silence path.)
+                let mut eng = match engine.try_lock() {
                     Ok(g) => g,
                     Err(_) => {
-                        // Poisoned engine: emit silence rather than panic.
                         for s in data.iter_mut() {
                             *s = 0.0;
                         }
                         return;
                     }
                 };
+                // Render mono-upmixed stereo into the scratch buffer.
+                if scratch.len() < frames * 2 {
+                    scratch.resize(frames * 2, 0.0);
+                }
                 eng.render(&mut scratch[..frames * 2], sample_rate as f32);
                 // Mono average -> all output channels.
                 for f in 0..frames {
@@ -120,7 +133,22 @@ fn build_stream(
                     }
                 }
             },
-            move |e| eprintln!("synth2: audio stream error: {e}"),
+            move |e| {
+                if e.kind() == ErrorKind::Xrun {
+                    // Host-reported underrun/overrun. cpal already recovered
+                    // the stream (prepare()); report the first glitch and
+                    // then only every XRUN_LOG_EVERY-th one, so a single
+                    // scheduling blip does not flood the log as fatal.
+                    let n = xruns_log.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n == 1 || n % XRUN_LOG_EVERY == 0 {
+                        eprintln!(
+                            "synth2: audio stream glitch #{n} ({e}); stream auto-recovered"
+                        );
+                    }
+                } else {
+                    eprintln!("synth2: audio stream error: {e}");
+                }
+            },
             Some(CONSTRUCT_TIMEOUT),
         )
         .map_err(|e| format!("could not open stream: {e}"))
