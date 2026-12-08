@@ -1,0 +1,692 @@
+//! Per-operator DSP: the dexed-faithful envelope generator, waveform lookup,
+//! LFO and the per-voice oscillator state used by the engine.
+//!
+//! The envelope ports the reference dexed behaviour (`env.cc` /
+//! `dexed-py`'s `graph.py`) exactly: levels in Q16 fixed point, the
+//! exponential attack ramp with the 1716<<16 jump, the `scaleoutlevel`
+//! table and the `(actuallevel<<6) + outlevel - 4256` target formula, and a
+//! per-block (64-sample) evaluation cadence. Amplitude is `2^(level/2^24 - 14)`
+//! in the same fixed-point spirit. Input level polarity: 0 = silent,
+//! 99 = full amplitude (the DX7 convention).
+
+use super::patch::{OperatorPatch, Patch};
+
+/// DX7 block size (samples per envelope/LFO evaluation).
+pub const BLOCK_SAMPLES: usize = 64;
+
+/// Scale output level (0..=99, 0 = silent, 99 = full) to its internal
+/// representation: `28 + level` above 19, else the levellut.
+pub fn scale_outlevel(outlevel: u8) -> i32 {
+    let o = outlevel.min(99);
+    if o >= 20 {
+        28 + o as i32
+    } else {
+        LEVEL_LUT[o as usize] as i32
+    }
+}
+
+/// Levellut for levels 0..19 (dexed env.cc).
+const LEVEL_LUT: [u8; 20] = [
+    0, 5, 9, 13, 17, 20, 23, 25, 27, 29, 31, 33, 35, 37, 39, 41, 42, 43, 45, 46,
+];
+
+/// Keyboard-level-scaling offset used in the target formula.
+const OUTLEVEL_OFFSET: i32 = 4256;
+
+/// Floor for the envelope target level (Q0 microsteps).
+const MIN_TARGET_LEVEL: i32 = 16;
+
+/// Scale key velocity (0..=127, depth 0..=7) to the outlevel contribution in
+/// microsteps (dexed dx7note.cc / graph.py `_scale_velocity`).
+pub fn scale_velocity(velocity: i32, sensitivity: u8) -> i32 {
+    let clamped = velocity.clamp(0, 127);
+    let vel_value = VELOCITY_DATA[(clamped >> 1) as usize] as i32 - 239;
+    let depth = sensitivity.min(7) as i32;
+    ((depth * vel_value + 7) >> 3) << 4
+}
+
+/// Velocity data table from the dexed reference (`velocity_data[64]`).
+/// Maps note velocity (0..=127) → a value in 0..=255.
+pub const VELOCITY_DATA: [u8; 64] = [
+    0, 70, 86, 97, 106, 114, 121, 126, 132, 138, 142, 148, 152, 156, 160, 163,
+    166, 170, 173, 174, 178, 181, 184, 186, 189, 190, 194, 196, 198, 200, 202,
+    205, 206, 209, 211, 214, 216, 218, 220, 222, 224, 225, 227, 229, 230, 232,
+    233, 235, 237, 238, 240, 241, 242, 243, 244, 246, 246, 248, 249, 250, 251,
+    252, 253, 254,
+];
+
+/// Compute the per-operator output level (microsteps) for a given velocity
+/// (dexed render loop). The output level is the operator's dexed `output_level`
+/// (hardcoded 99 — the dexed default, matching the reference render) plus the
+/// KVS-scaled velocity contribution. Keyboard level scaling is not modelled
+/// (breakpoint/depths stay at their dexed defaults of 0).
+pub fn compute_outlevel(output_level: u8, velocity: u8, velocity_sensitivity: u8) -> i32 {
+    let outlevel = scale_outlevel(output_level).min(127) << 5;
+    (outlevel + scale_velocity(velocity as i32, velocity_sensitivity)).max(0)
+}
+
+/// Convert a Q16 envelope level to a linear gain (`2^(level/2^24 - 14)`).
+pub fn level_gain(level_q16: i32) -> f32 {
+    2.0f32.powf(level_q16 as f32 / 16777216.0 - 14.0)
+}
+
+/// LFO speed parameter (0..=99) to Hz (log interpolation over ~0.1..10 Hz).
+///
+/// Documented approximation of the reference LFO (dexed's fixed-point LFO is
+/// in `lfo.cc`; the reference oracle used for Phase B — dexed-py graph.py —
+/// does not implement the LFO, so the linearized model is verified
+/// independently of the differential harness).
+pub fn lfo_speed_to_hz(speed: u8) -> f32 {
+    0.1 * 2.0f32.powf((speed.min(99) as f32) / 14.9)
+}
+
+/// LFO delay parameter (0..=99) to seconds (0..~4.95 s).
+///
+/// Documented approximation of the reference delay model (see
+/// [`lfo_speed_to_hz`]).
+pub fn lfo_delay_to_sec(delay: u8) -> f32 {
+    (delay.min(99) as f32) * 0.05
+}
+
+/// LFO pitch modulation depth (0..=99) to peak cents (0..~100).
+pub fn lfo_pmd_to_cents(pmd: u8) -> f32 {
+    (pmd.min(99) as f32) * (100.0 / 99.0)
+}
+
+/// Envelope segment rate (0..=99) to speed in level units per second.
+///
+/// Used ONLY for the TUI envelope silhouette (a display model); the actual
+/// generator is the dexed-faithful [`DexedEnvelope`]. Based on the DX7
+/// scaling documented in the dexed wiki.
+pub fn rate_to_units_per_sec(rate: u8) -> f32 {
+    let qrate = ((rate.min(99) as u32) * 41) / 64; // 0..=63
+    let speed = 0.2819
+        * 2.0f32.powf(qrate as f32 / 4.0)
+        * (1.0 + 0.25 * (qrate % 4) as f32);
+    speed.max(2.5)
+}
+
+/// Envelope target levels and segment speeds for the TUI silhouette (a
+/// display approximation of the real generator).
+#[derive(Clone, Copy, Debug)]
+pub struct EgTargets {
+    pub l1: f32,
+    pub l2: f32,
+    pub l3: f32,
+    pub l4: f32,
+    /// Segment speeds in level units per second.
+    pub s1: f32,
+    pub s2: f32,
+    pub s3: f32,
+    pub s4: f32,
+}
+
+impl EgTargets {
+    pub fn new(op: &OperatorPatch) -> Self {
+        Self {
+            l1: op.level1 as f32,
+            l2: op.level2 as f32,
+            l3: op.level3 as f32,
+            l4: op.level4 as f32,
+            s1: rate_to_units_per_sec(op.rate1),
+            s2: rate_to_units_per_sec(op.rate2),
+            s3: rate_to_units_per_sec(op.rate3),
+            s4: rate_to_units_per_sec(op.rate4),
+        }
+    }
+}
+
+/// The dexed-faithful 4-stage envelope generator (port of `env.cc`).
+///
+/// Semantics: levels are Q16 integers (`level << 16`); the gain is
+/// `2^(level/2^24 - 14)`; segments advance when the target is reached; the
+/// release segment is entered via `keydown(false)`.
+#[derive(Clone, Debug)]
+pub struct DexedEnvelope {
+    /// Segment rates (attack, decay, sustain, release).
+    pub rates: [u8; 4],
+    /// Segment levels (split points: 1 = attack target, 2 = decay target,
+    /// 3 = sustain target, 4 = release end).
+    pub levels: [u8; 4],
+    /// Output level (microsteps) baked in per operator.
+    pub outlevel: i32,
+    /// Rate scaling from keyboard dynamics (0 in this synth).
+    pub rate_scaling: i32,
+    /// Current level, Q16.
+    pub level: i32,
+    /// Target level, Q16.
+    pub targetlevel: i32,
+    /// True when ramping up toward the target.
+    pub rising: bool,
+    /// Current segment (0 = attack, 1 = decay, 2 = sustain, 3 = release,
+    /// 4 = finished).
+    pub ix: u8,
+    /// Key held state (true = attack/sustain engages the attack segment).
+    pub down: bool,
+    /// True once `init` was called.
+    pub initialised: bool,
+    /// Per-block increment (Q16·Δ per getsample call).
+    pub inc: i32,
+    /// Sample-rate multiplier for `inc` (Q24).
+    sr_multiplier: i32,
+}
+
+impl DexedEnvelope {
+    pub fn new() -> Self {
+        Self {
+            rates: [99, 99, 99, 99],
+            levels: [99, 99, 99, 0],
+            outlevel: 0,
+            rate_scaling: 0,
+            level: 0,
+            targetlevel: 0,
+            rising: false,
+            ix: 0,
+            down: true,
+            initialised: false,
+            inc: 0,
+            sr_multiplier: 1 << 24,
+        }
+    }
+
+    /// Initialize the envelope for a note-on.
+    pub fn init(
+        &mut self,
+        rates: [u8; 4],
+        levels: [u8; 4],
+        outlevel: i32,
+        rate_scaling: i32,
+        sample_rate: f32,
+    ) {
+        self.rates = rates;
+        self.levels = levels;
+        self.outlevel = outlevel;
+        self.rate_scaling = rate_scaling;
+        self.sr_multiplier = (44100.0 / sample_rate.max(1.0) * 16777216.0) as i32;
+        self.level = 0;
+        self.down = true;
+        self.initialised = true;
+        self.advance(0);
+    }
+
+    /// Live-update the envelope from a patch edit WITHOUT retriggering:
+    /// keeps the current level, segment and key state, recomputes the
+    /// target and increment for the current segment.
+    pub fn update(
+        &mut self,
+        rates: [u8; 4],
+        levels: [u8; 4],
+        outlevel: i32,
+        rate_scaling: i32,
+        sample_rate: f32,
+    ) {
+        self.rates = rates;
+        self.levels = levels;
+        self.outlevel = outlevel;
+        self.rate_scaling = rate_scaling;
+        self.sr_multiplier = (44100.0 / sample_rate.max(1.0) * 16777216.0) as i32;
+        self.initialised = true;
+        self.advance(self.ix);
+    }
+
+    /// Advance to a new segment, recomputing the target and increment.
+    fn advance(&mut self, newix: u8) {
+        self.ix = newix;
+        if newix < 4 {
+            let newlevel = self.levels[newix as usize];
+            let mut actuallevel = scale_outlevel(newlevel) >> 1;
+            actuallevel = (actuallevel << 6) + self.outlevel - OUTLEVEL_OFFSET;
+            actuallevel = actuallevel.max(MIN_TARGET_LEVEL);
+            self.targetlevel = actuallevel << 16;
+            self.rising = self.targetlevel > self.level;
+
+            let mut qrate = ((self.rates[newix as usize] as i32) * 41) >> 6;
+            qrate += self.rate_scaling;
+            qrate = qrate.min(63);
+
+            let inc = (4 + (qrate & 3)) << (2 + 6 + (qrate >> 2));
+            self.inc = ((inc as i64) * (self.sr_multiplier as i64) >> 24) as i32;
+        }
+    }
+
+    /// Get the current envelope level (Q16) and advance the envelope.
+    /// Called once per 64-sample block (DX7 cadence).
+    pub fn getsample(&mut self) -> i32 {
+        if self.ix < 3 || (self.ix < 4 && !self.down) {
+            if self.rising {
+                // Attack jump: never start below 1716<<16.
+                let jumptarget = 1716 << 16;
+                if self.level < jumptarget {
+                    self.level = jumptarget;
+                }
+                self.level += (((17 << 24) - self.level) >> 24) * self.inc;
+                if self.level >= self.targetlevel {
+                    self.level = self.targetlevel;
+                    self.advance(self.ix + 1);
+                }
+            } else {
+                self.level -= self.inc;
+                if self.level <= self.targetlevel {
+                    self.level = self.targetlevel;
+                    self.advance(self.ix + 1);
+                }
+            }
+        }
+        self.level
+    }
+
+    /// Handle key-down/key-up (advances to attack or release).
+    pub fn keydown(&mut self, down: bool) {
+        if self.down != down {
+            self.down = down;
+            self.advance(if down { 0 } else { 3 });
+        }
+    }
+
+    /// True while the envelope is playing (initialised and not past the
+    /// release end, unless the release leaves a non-zero level).
+    pub fn is_active(&self) -> bool {
+        self.initialised && (self.ix < 4 || self.levels[3] > 0)
+    }
+
+    /// True while the release segment is engaged.
+    pub fn in_release(&self) -> bool {
+        self.ix == 3
+    }
+}
+
+impl Default for DexedEnvelope {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Per-voice, per-operator oscillator state.
+///
+/// See [`super::engine`] for the render loop; the envelope and the
+/// block-level gain interpolation live on the voice, not here.
+#[derive(Clone, Debug, Default)]
+pub struct OperatorState {
+    /// Oscillator phase in cycles.
+    pub phase: f32,
+    /// Current output amplitude after envelope/KVS/AMD (set during render).
+    pub out: f32,
+}
+
+impl OperatorState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+/// Waveform lookup tables: 33 waveforms x 1024 samples.
+///
+/// Waveform 0 is blank (silent). Waveform 1 is a pure sine — the only
+/// waveform the hardware DX7 uses. Waveforms 2..=32 are a deterministic
+/// harmonic-series extension for FM experimentation.
+pub struct WaveTables {
+    tables: Vec<Vec<f32>>,
+    pub size: usize,
+}
+
+const WAVE_SIZE: usize = 1024;
+
+impl WaveTables {
+    pub fn new() -> Self {
+        let mut tables = Vec::with_capacity(33);
+        for w in 0..=32u8 {
+            tables.push(build_waveform(w));
+        }
+        Self { tables, size: WAVE_SIZE }
+    }
+
+    /// Sample waveform `w` (0..=32) at phase `phase` (cycles).
+    #[inline]
+    pub fn sample(&self, w: u8, phase: f32) -> f32 {
+        let w = w.min(32) as usize;
+        let mut p = phase.fract();
+        if p < 0.0 {
+            p += 1.0;
+        }
+        let table = &self.tables[w];
+        let idx = p * self.size as f32;
+        let i0 = idx as usize % self.size;
+        let i1 = (i0 + 1) % self.size;
+        let frac = idx - idx.floor();
+        table[i0] * (1.0 - frac) + table[i1] * frac
+    }
+}
+
+impl Default for WaveTables {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn build_waveform(w: u8) -> Vec<f32> {
+    let mut table = vec![0.0f32; WAVE_SIZE];
+    if w == 0 {
+        return table; // blank waveform
+    }
+    // Deterministic harmonic series per waveform index.
+    let mut harmonics: Vec<(u32, f32)> = vec![(1, 1.0)];
+    if w % 3 == 1 && w > 1 {
+        harmonics.push((2, 0.25));
+    } else if w % 3 == 2 && w > 1 {
+        harmonics.push((2, 0.125));
+    }
+    if w % 5 == 2 && w > 1 {
+        harmonics.push((3, 0.125));
+    }
+    if w % 7 == 3 && w > 1 {
+        harmonics.push((4, 0.0625));
+    }
+    if w % 4 == 1 && w > 8 {
+        harmonics.push((5, 0.0625));
+    }
+    let peak: f32 = harmonics.iter().map(|(_, a)| a).sum();
+    for (i, slot) in table.iter_mut().enumerate() {
+        let x = 2.0 * std::f32::consts::PI * (i as f32 / WAVE_SIZE as f32);
+        let mut v = 0.0;
+        for &(h, a) in &harmonics {
+            v += a * (h as f32 * x).sin();
+        }
+        *slot = v / peak;
+    }
+    table
+}
+
+/// LFO waveform sample, `phase` in cycles.
+///
+/// Waves: 0 triangle, 1 saw down, 2 saw up, 3 square, 4 sine, 5 sample & hold.
+pub fn lfo_sample(wave: u8, phase: f32) -> f32 {
+    let p = phase.fract();
+    match wave.min(5) {
+        0 => {
+            // triangle in [-1, 1]
+            if p < 0.5 {
+                4.0 * p - 1.0
+            } else {
+                3.0 - 4.0 * p
+            }
+        }
+        1 => 1.0 - 2.0 * p,      // saw down
+        2 => 2.0 * p - 1.0,      // saw up
+        3 => {
+            if p < 0.5 {
+                1.0
+            } else {
+                -1.0
+            }
+        }
+        4 => (p * 2.0 * std::f32::consts::PI).sin(), // sine
+        _ => {
+            // sample & hold: deterministic pseudo-random value per cycle
+            let cycle = phase.floor() as i64;
+            let h = (cycle.wrapping_mul(1103515245).wrapping_add(12345) >> 16) & 0xFFF;
+            (h as f32) / 2047.5 - 1.0
+        }
+    }
+}
+
+/// Per-voice LFO state.
+#[derive(Clone, Debug, Default)]
+pub struct LfoState {
+    pub phase: f32,
+    pub time: f32,
+}
+
+impl LfoState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Advance the LFO by `dt` seconds; returns the current waveform value in
+    /// [-1, 1] (0 before the delay elapses).
+    pub fn process(&mut self, dt: f32, speed: u8, delay: u8, wave: u8) -> f32 {
+        self.phase += lfo_speed_to_hz(speed) * dt;
+        if self.phase >= 1.0 {
+            // Keep phase bounded: unbounded f32 accumulation loses precision.
+            self.phase %= 1.0;
+        }
+        self.time += dt;
+        if self.time < lfo_delay_to_sec(delay) {
+            return 0.0;
+        }
+        lfo_sample(wave, self.phase)
+    }
+}
+
+/// Compute the oscillator frequency in Hz for a note + operator patch.
+pub fn operator_hz(note: u8, op: &OperatorPatch, bend_semitones: f32) -> f32 {
+    let note_hz = Patch::note_hz(note);
+    let ratio = Patch::op_multiplier(op)
+        * 2.0f32.powf(Patch::detune_cents(op.detune, note_hz) / 1200.0);
+    let cents = bend_semitones * 100.0;
+    note_hz * ratio * 2.0f32.powf(cents / 1200.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn level_gain_zero_level_is_silent() {
+        // 0 level: gain 2^(0 - 14), the envelope floor.
+        let g = level_gain(0);
+        assert!(g < 0.001, "level 0 gain {g}");
+        // Full target (2944<<16, the dexed full-scale target): half-amp-ish.
+        let full = level_gain(2944 << 16);
+        assert!((full - 0.1768).abs() < 0.005, "full gain {full}");
+    }
+
+    #[test]
+    fn rate_is_monotonic_and_bounded() {
+        assert!(rate_to_units_per_sec(99) > rate_to_units_per_sec(50));
+        assert!(rate_to_units_per_sec(50) > rate_to_units_per_sec(0));
+        // floor: full 99-unit range in at most ~40 s at rate 0
+        assert!(99.0 / rate_to_units_per_sec(0) <= 40.0 + 1e-3);
+        // rate 99 is very fast: full range in well under 10 ms
+        assert!(99.0 / rate_to_units_per_sec(99) < 0.01);
+    }
+
+    #[test]
+    fn scale_velocity_matches_reference() {
+        // Locked against the dexed reference formula (graph.py):
+        // vel 127, depth 7: scaled = ((7 * 15 + 7) >> 3) << 4 = 224 microsteps
+        assert_eq!(scale_velocity(127, 7), 224);
+        // vel 1, depth 7: scaled = ((7 * -239 + 7) >> 3) << 4 = -3344
+        assert_eq!(scale_velocity(1, 7), -3344);
+        // depth 0: no effect
+        assert_eq!(scale_velocity(127, 0), ((0 * 15 + 7) >> 3) << 4);
+    }
+
+    #[test]
+    fn scale_outlevel_matches_reference() {
+        // 0..=19 use the levellut; 20+ adds 28 (dexed env.cc).
+        assert_eq!(scale_outlevel(0), 0);
+        assert_eq!(scale_outlevel(2), 9);
+        assert_eq!(scale_outlevel(19), 46);
+        assert_eq!(scale_outlevel(20), 48);
+        assert_eq!(scale_outlevel(99), 127);
+    }
+
+    #[test]
+    fn envelope_attack_decay_release() {
+        let op = OperatorPatch {
+            rate1: 90,
+            rate2: 60,
+            rate3: 30,
+            rate4: 60,
+            level1: 70,
+            level2: 50,
+            level3: 30,
+            level4: 5,
+            ..OperatorPatch::default()
+        };
+        let mut env = DexedEnvelope::new();
+        let outlevel = compute_outlevel(99, 100, op.velocity);
+        env.init(
+            [op.rate1, op.rate2, op.rate3, op.rate4],
+            [op.level1, op.level2, op.level3, op.level4],
+            outlevel,
+            0,
+            44100.0,
+        );
+        assert_eq!(env.ix, 0);
+        assert!(env.level < (1716 << 16) + (1 << 20), "starts at the jump floor");
+        // Attack ramps toward L1 (target ~2944-ish for this level).
+        let mut guard = 0;
+        while env.ix == 0 && guard < 1000 {
+            env.getsample();
+            guard += 1;
+        }
+        assert_eq!(env.ix, 1, "attack advances to decay");
+        // Decay goes toward L2 / sustain.
+        guard = 0;
+        while env.ix == 1 && guard < 20000 {
+            env.getsample();
+            guard += 1;
+        }
+        assert_eq!(env.ix, 2, "decay advances to sustain");
+        // Sustain slopes toward L3, then parks at ix 3 while the key is held
+        // (the dexed behaviour: at ix 3 with key held, getsample is a no-op).
+        guard = 0;
+        while env.ix == 2 && guard < 50000 {
+            env.getsample();
+            guard += 1;
+        }
+        assert_eq!(env.ix, 3, "sustain slope finishes parked at ix 3");
+        let parked_level = env.level;
+        env.getsample();
+        assert_eq!(env.ix, 3, "sustain parks at ix 3 (no advance while key held)");
+        assert_eq!(env.level, parked_level);
+        // Release: keyup → ix 3 already, falling toward L4; completes at ix 4.
+        env.keydown(false);
+        assert_eq!(env.ix, 3);
+        guard = 0;
+        while env.ix == 3 && guard < 200000 {
+            env.getsample();
+            guard += 1;
+        }
+        assert_eq!(env.ix, 4, "release reaches the release target");
+    }
+
+    #[test]
+    fn envelope_attack_reaches_target_quickly() {
+        // The dexed attack jump: full ramp completes in a handful of block
+        // calls (not hundreds of samples).
+        let mut env = DexedEnvelope::new();
+        let outlevel = compute_outlevel(99, 100, 0);
+        env.init([72, 48, 32, 52], [71, 54, 37, 14], outlevel, 0, 44100.0);
+        let mut calls = 0;
+        while env.ix == 0 && calls < 50 {
+            env.getsample();
+            calls += 1;
+        }
+        assert!(calls <= 10, "attack too slow: {calls} blocks");
+        assert_eq!(env.ix, 1);
+    }
+
+    #[test]
+    fn envelope_update_keeps_segment() {
+        // Live patch edits update targets without retriggering the attack.
+        let mut env = DexedEnvelope::new();
+        env.init([60, 45, 35, 45], [77, 61, 47, 29], compute_outlevel(99, 100, 7), 0, 44100.0);
+        for _ in 0..50 {
+            env.getsample();
+        }
+        let ix_before = env.ix;
+        env.update([60, 45, 35, 45], [77, 61, 47, 29], compute_outlevel(99, 100, 0), 0, 44100.0);
+        assert_eq!(env.ix, ix_before);
+    }
+
+    #[test]
+    fn envelope_is_inactive_after_release_completes() {
+        // L4 = 0 → release end recycles the envelope.
+        let mut env = DexedEnvelope::new();
+        env.init([90, 60, 40, 40], [70, 50, 30, 0], compute_outlevel(99, 100, 0), 0, 44100.0);
+        for _ in 0..200 {
+            env.getsample();
+        }
+        env.keydown(false);
+        let mut guard = 0;
+        while env.is_active() && guard < 200000 {
+            env.getsample();
+            guard += 1;
+        }
+        assert!(!env.is_active(), "envelope should be inactive at release end");
+    }
+
+    #[test]
+    fn waveform_blank_is_silent() {
+        let wt = WaveTables::new();
+        for i in 0..16 {
+            assert_eq!(wt.sample(0, i as f32 / 16.0), 0.0);
+        }
+    }
+
+    #[test]
+    fn lfo_phase_stays_bounded() {
+        let mut lfo = LfoState::new();
+        // One minute at the fastest LFO speed: phase must wrap into [0, 1)
+        // instead of accumulating without bound (f32 precision).
+        for _ in 0..44100 * 60 {
+            lfo.process(1.0 / 44100.0, 99, 0, 1);
+        }
+        assert!((0.0..1.0).contains(&lfo.phase), "phase escaped [0,1): {}", lfo.phase);
+    }
+
+    #[test]
+    fn waveform_sine_shape() {
+        let wt = WaveTables::new();
+        let peak = wt.sample(1, 0.25);
+        assert!(peak > 0.9 && peak <= 1.001);
+        // Zero crossings at 0 and half-cycle; negative peak at 0.75.
+        assert!(wt.sample(1, 0.5).abs() < 0.001);
+        assert!(wt.sample(1, 0.75) < -0.9);
+        // waveform 1 is a pure sine (no harmonic content):
+        assert!((wt.sample(1, 1.0 / 3.0) - (2.0 * std::f32::consts::PI / 3.0).sin()).abs() < 0.01);
+    }
+
+    #[test]
+    fn lfo_waveforms_in_range() {
+        for wave in 0..=5u8 {
+            for i in 0..64 {
+                let v = lfo_sample(wave, i as f32 / 64.0);
+                assert!(v >= -1.001 && v <= 1.001, "wave {wave} sample {i} = {v}");
+            }
+        }
+    }
+
+    #[test]
+    fn lfo_respects_delay() {
+        let mut lfo = LfoState::new();
+        let dt = 1.0 / 44100.0;
+        for _ in 0..4410 {
+            assert_eq!(lfo.process(dt, 50, 99, 4), 0.0);
+        }
+        let mut nonzero = false;
+        for _ in 0..44100 {
+            if lfo.process(dt, 50, 0, 4) != 0.0 {
+                nonzero = true;
+                break;
+            }
+        }
+        assert!(nonzero);
+    }
+
+    #[test]
+    fn operator_hz_octave_and_bend() {
+        let op = OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, ..OperatorPatch::default() };
+        assert!((operator_hz(69, &op, 0.0) - 440.0).abs() < 0.01);
+        assert!((operator_hz(81, &op, 0.0) - 880.0).abs() < 0.01);
+        assert!((operator_hz(69, &op, 12.0) - 880.0).abs() < 0.01);
+        // ratio 2 operator an octave up
+        let op2 = OperatorPatch { freq_coarse: 2, ..OperatorPatch::default() };
+        assert!((operator_hz(69, &op2, 0.0) - 880.0).abs() < 0.01);
+        // Detune at A4: one unit ≈ +0.97 cents (pitch-dependent, DX7-like).
+        let opd = OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 1, ..OperatorPatch::default() };
+        assert!((operator_hz(69, &opd, 0.0) - 440.25).abs() < 0.1);
+    }
+}

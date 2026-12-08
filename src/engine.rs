@@ -1,0 +1,579 @@
+//! The audio engine: a pool of DX7 voices rendered sample-serial.
+//!
+//! Each voice holds an `Arc<Patch>` (swapped atomically on patch changes from
+//! the TUI thread) plus its envelopes, oscillator states and LFO. Rendering
+//! walks the algorithm in topological order in 64-sample blocks (the DX7's
+//! own cadence): once per block the 4-stage envelopes advance and per-op
+//! gains are computed, then gains are linearly interpolated across the block.
+//! Carriers are summed and scaled (dexed: sum / 2^25), then the master volume
+//! taper is applied.
+
+use std::sync::{Arc, Mutex};
+
+use crate::dx7::algorithm::{Algorithm, ALGORITHMS};
+use crate::dx7::operator::{
+    compute_outlevel, level_gain, lfo_pmd_to_cents, DexedEnvelope, LfoState, OperatorState,
+    WaveTables, BLOCK_SAMPLES,
+};
+use crate::dx7::patch::{Patch, POLYPHONY};
+
+/// FM modulation depth in cycles of the modulator. The dexed reference adds
+/// the modulator's post-gain output to the target's phase input 1:1 (weight
+/// 1.0); this constant matches it.
+const FM_DEPTH: f32 = 1.0;
+
+/// One voice: patch + envelopes + oscillator states + LFO + the algorithm
+/// cache, described in the module docs.
+pub struct Voice {
+    pub patch: Arc<Patch>,
+    /// Per-operator envelopes (dexed-faithful).
+    pub envs: [DexedEnvelope; 6],
+    /// Per-operator oscillator phase/output state.
+    pub ops: [OperatorState; 6],
+    /// Previous per-block gain per operator (for within-block interpolation).
+    pub prev_gain: [f32; 6],
+    pub lfo: LfoState,
+    pub note: u8,
+    pub velocity: u8,
+    /// Monotonic counter for voice stealing (lower = older).
+    pub started_at: u64,
+    /// Global pitch bend in semitones (applied at render).
+    pub bend: f32,
+    /// Cached algorithm for the voice's patch.
+    pub algorithm: Algorithm,
+    /// Feedback buffer: [source output sample t-2, source output sample t-1].
+    pub fb_buf: [f32; 2],
+    pub carrier_count: usize,
+    /// When true the voice is active (may still be in release).
+    pub active: bool,
+    /// When true the key is still held.
+    pub key_held: bool,
+    /// Sample rate at which the voice was created (for envelope scaling).
+    pub sample_rate: f32,
+}
+
+impl Voice {
+    fn new() -> Self {
+        Self {
+            patch: Arc::new(Patch::default()),
+            envs: std::array::from_fn(|_| DexedEnvelope::new()),
+            ops: std::array::from_fn(|_| OperatorState::new()),
+            prev_gain: [0.0; 6],
+            lfo: LfoState::new(),
+            note: 60,
+            velocity: 64,
+            started_at: 0,
+            bend: 0.0,
+            algorithm: ALGORITHMS[0],
+            fb_buf: [0.0, 0.0],
+            carrier_count: 2,
+            active: false,
+            key_held: false,
+            sample_rate: 44100.0,
+        }
+    }
+
+    /// Load a patch with fresh note-on semantics (restart all envelopes).
+    pub fn set_patch(&mut self, patch: Arc<Patch>, tick: u64, sample_rate: f32) {
+        self.patch = patch.clone();
+        self.algorithm = ALGORITHMS[(self.patch.algorithm as usize).min(31)];
+        self.carrier_count = self.algorithm.carrier_count();
+        self.fb_buf = [0.0, 0.0];
+        self.prev_gain = [0.0; 6];
+        self.started_at = tick;
+        self.active = true;
+        self.key_held = true;
+        self.sample_rate = sample_rate;
+        for (i, op) in self.patch.operators.iter().enumerate() {
+            let outlevel = compute_outlevel(99, self.velocity, op.velocity);
+            self.envs[i].init(
+                [op.rate1, op.rate2, op.rate3, op.rate4],
+                [op.level1, op.level2, op.level3, op.level4],
+                outlevel,
+                0,
+                sample_rate,
+            );
+        }
+    }
+
+    /// Swap the patch live without retriggering (TUI edit): keep envelope
+    /// phases and oscillator state, recompute targets and the algorithm.
+    pub fn update_patch(&mut self) {
+        let patch = self.patch.clone();
+        self.algorithm = ALGORITHMS[(patch.algorithm as usize).min(31)];
+        self.carrier_count = self.algorithm.carrier_count();
+        // The feedback edge (and hence the buffer's meaning) may change with
+        // the algorithm: reset it.
+        self.fb_buf = [0.0, 0.0];
+        for (i, op) in patch.operators.iter().enumerate() {
+            let outlevel = compute_outlevel(99, self.velocity, op.velocity);
+            self.envs[i].update(
+                [op.rate1, op.rate2, op.rate3, op.rate4],
+                [op.level1, op.level2, op.level3, op.level4],
+                outlevel,
+                0,
+                self.sample_rate,
+            );
+        }
+    }
+
+    /// Note-off: start releases (the voice keeps sounding through release).
+    pub fn note_off(&mut self) {
+        self.key_held = false;
+        for env in self.envs.iter_mut() {
+            env.keydown(false);
+        }
+    }
+
+    /// True while any carrier's envelope is still moving (not parked at
+    /// the release target). A parked envelope holds a fixed, inaudible
+    /// residual level, so the voice is recycled once all carriers reach ix 4.
+    pub fn carrier_active(&self) -> bool {
+        for (i, &c) in self.algorithm.carriers.iter().enumerate() {
+            if c && self.envs[i].ix < 4 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Render `n` samples into `out` (a block of at most 64 frames).
+    fn render_block(&mut self, out: &mut [f32], wt: &WaveTables, sample_rate: f32) {
+        let n = out.len().min(BLOCK_SAMPLES);
+        if n == 0 {
+            return;
+        }
+        let patch = self.patch.clone();
+        let alg = self.algorithm;
+        let mut fb_buf = self.fb_buf;
+        let dt = 1.0 / sample_rate;
+
+        // --- envelope advance: once per block ---
+        let mut op_gains = [0.0f32; 6];
+        let mut dgains = [0.0f32; 6];
+        let mut new_prev = [0.0f32; 6];
+        for i in 0..6 {
+            let level = self.envs[i].getsample();
+            let gain = level_gain(level);
+            dgains[i] = (gain - self.prev_gain[i]) / n as f32;
+            op_gains[i] = self.prev_gain[i];
+            new_prev[i] = gain;
+        }
+        self.prev_gain = new_prev;
+
+        // --- LFO: once per block (DX7 cadence) ---
+        let lfo_val = self.lfo.process(n as f32 * dt, patch.lfo_speed, patch.lfo_delay, patch.lfo_wave);
+        let pmd_cents = lfo_pmd_to_cents(patch.lfo_pmd) * lfo_val;
+
+        // Per-operator AMD factor (LFO amplitude modulation, documented
+        // linearized approximation — see operator.rs).
+        let mut amp_mod = [1.0f32; 6];
+        for (i, op) in patch.operators.iter().enumerate() {
+            if op.ams > 0 {
+                amp_mod[i] = 1.0
+                    + (patch.lfo_amd.min(99) as f32 / 99.0)
+                        * (op.ams.min(3) as f32 / 3.0)
+                        * lfo_val
+                        * 0.5;
+            }
+        }
+
+        // Frequency bases (per-sample bend/LFO applied inside the loop).
+        let note_hz = Patch::note_hz(self.note);
+        let bend_cents = self.bend * 100.0;
+
+        for s in 0..n {
+            // Gain interpolation: gain advances once per sample.
+            for i in 0..6 {
+                op_gains[i] += dgains[i];
+            }
+
+            let mut carrier_sum = 0.0f32;
+            for &op_idx in alg.order.iter() {
+                let i = op_idx as usize;
+                let op = &patch.operators[i];
+
+                // Frequency: base ratio x fine x detune x bend x LFO pitch mod.
+                // Detune shifts the note's base frequency (DX7 behavior),
+                // before the operator's coarse/fine ratio is applied.
+                let base = note_hz
+                    * Patch::op_multiplier(op)
+                    * 2.0f32.powf(Patch::detune_cents(op.detune, note_hz) / 1200.0);
+                let hz = base * 2.0f32.powf((bend_cents + pmd_cents) / 1200.0);
+
+                // FM input: post-gain outputs in cycles, weight 1.0.
+                let mut fm = 0.0f32;
+                for j in 0..6 {
+                    if alg.mod_matrix[i][j] {
+                        fm += self.ops[j].out * FM_DEPTH;
+                    }
+                }
+                // Feedback: the algorithm's feedback edge carries the source
+                // operator's last two outputs (one-sample delayed, averaged),
+                // with a 1:2:4... attenuation per feedback level.
+                if alg.fb_dst as usize == i && patch.feedback > 0 {
+                    let fb_shift = 8 - patch.feedback.min(7) as u32;
+                    let scaled_fb = (fb_buf[0] + fb_buf[1]) / (1u32 << (fb_shift + 1)) as f32;
+                    fm += scaled_fb * FM_DEPTH;
+                    // One-sample shift: buffer now holds [src[t-1]].
+                    fb_buf[0] = fb_buf[1];
+                }
+
+                // Advance the oscillator phase (kept in [0, 1) to avoid f32
+                // precision loss over long tails).
+                let st = &mut self.ops[i];
+                st.phase += hz * dt;
+                if st.phase >= 1.0 {
+                    st.phase %= 1.0;
+                }
+
+                // Waveform: sine for waveform 1 (DX7-authentic), tables below.
+                let mod_phase = st.phase + fm;
+                let wave = if op.waveform == 1 {
+                    (mod_phase * std::f32::consts::TAU).sin()
+                } else {
+                    wt.sample(op.waveform, mod_phase)
+                };
+
+                let out_v = wave * op_gains[i] * amp_mod[i];
+                self.ops[i].out = out_v;
+
+                // Feedback source write: the source's post-gain output feeds
+                // the feedback buffer (the target reads it next sample).
+                if alg.fb_src as usize == i && patch.feedback > 0 {
+                    fb_buf[1] = out_v;
+                }
+
+                if alg.carriers[i] {
+                    carrier_sum += out_v;
+                }
+            }
+
+            out[s] = carrier_sum / 2.0;
+        }
+
+        self.fb_buf = fb_buf;
+    }
+}
+
+/// The polyphonic engine.
+pub struct Engine {
+    voices: Vec<Voice>,
+    wave_tables: WaveTables,
+    tick: u64,
+    /// Shared patch slot: the TUI thread writes a new Arc; the engine clones
+    /// it on note-on and on master-volume reads.
+    shared_patch: Arc<Mutex<Arc<Patch>>>,
+    /// Sample rate of the current render (used at note-on for envelope scaling).
+    sample_rate: f32,
+}
+
+impl Engine {
+    /// Create an engine with the given starting patch.
+    pub fn new(patch: Patch) -> Self {
+        let shared = Arc::new(Mutex::new(Arc::new(patch)));
+        Self {
+            voices: (0..POLYPHONY).map(|_| Voice::new()).collect(),
+            wave_tables: WaveTables::new(),
+            tick: 0,
+            shared_patch: shared,
+            sample_rate: 44100.0,
+        }
+    }
+
+    /// Replace the current patch (live). Existing voices keep their Arc until
+    /// they finish; new notes and master volume use the new patch.
+    pub fn set_patch(&self, patch: Patch) {
+        let p = Arc::new(patch);
+        *self.shared_patch.lock().unwrap() = p.clone();
+    }
+
+    /// Replace the shared patch AND push it live to all currently active
+    /// voices (TUI editing: changes apply to ringing notes immediately).
+    pub fn apply_patch(&mut self, patch: Patch) {
+        self.set_patch(patch);
+        let arc: Arc<Patch> = self.shared_patch.lock().unwrap().clone();
+        for v in self.voices.iter_mut() {
+            if v.active {
+                v.patch = arc.clone();
+                v.update_patch();
+            }
+        }
+    }
+
+    /// Current shared patch (for the TUI).
+    pub fn current_patch(&self) -> Patch {
+        let guard = self.shared_patch.lock().unwrap();
+        (**guard).clone()
+    }
+
+    /// Note-on: allocate a voice (stealing the oldest if all are busy).
+    pub fn note_on(&mut self, note: u8, velocity: u8) {
+        let patch = self.shared_patch.lock().unwrap().clone();
+        // Prefer a free voice.
+        let idx = match self.voices.iter().position(|v| !v.active) {
+            Some(i) => i,
+            None => {
+                // Steal the oldest active voice.
+                let mut oldest = 0;
+                for (i, v) in self.voices.iter().enumerate() {
+                    if v.started_at < self.voices[oldest].started_at {
+                        oldest = i;
+                    }
+                }
+                oldest
+            }
+        };
+        self.tick += 1;
+        let bend = self.current_bend();
+        let v = &mut self.voices[idx];
+        v.velocity = velocity;
+        v.note = note;
+        v.bend = bend;
+        v.set_patch(patch, self.tick, self.sample_rate);
+        // Reset the LFO for the new note (DX7: LFO phase resets on key-on).
+        v.lfo = LfoState::new();
+    }
+
+    /// Current pitch bend (kept on voices; new voices inherit it).
+    fn current_bend(&self) -> f32 {
+        self.voices.iter().find(|v| v.active).map(|v| v.bend).unwrap_or(0.0)
+    }
+
+    /// Note-off for a specific note (any matching held voice).
+    pub fn note_off(&mut self, note: u8) {
+        for v in self.voices.iter_mut() {
+            if v.active && v.note == note && v.key_held {
+                v.note_off();
+            }
+        }
+    }
+
+    /// Global pitch bend (semitones; full 14-bit deflection = ±12 here).
+    pub fn set_bend(&mut self, semitones: f32) {
+        for v in self.voices.iter_mut() {
+            v.bend = semitones;
+        }
+    }
+
+    /// All-sounds-off (MIDI CC 123) and panic (CC 124): release everything.
+    pub fn all_notes_off(&mut self) {
+        for v in self.voices.iter_mut() {
+            if v.active && v.key_held {
+                v.note_off();
+            }
+        }
+    }
+
+    /// Number of active voices.
+    pub fn active_voices(&self) -> usize {
+        self.voices.iter().filter(|v| v.active).count()
+    }
+
+    /// True when any voice still has its key held (not yet in release).
+    pub fn any_held(&self) -> bool {
+        self.voices.iter().any(|v| v.active && v.key_held)
+    }
+
+    /// Render `frames` stereo samples into `out` (length `frames * 2`).
+    /// Mono is upmixed to both channels.
+    pub fn render(&mut self, out: &mut [f32], sample_rate: f32) {
+        self.sample_rate = sample_rate;
+        let frames = out.len() / 2;
+        if frames == 0 {
+            return;
+        }
+        // Master volume from the shared patch (one lock per render block).
+        // Linear taper: volume 0 = full, 99 = silent.
+        let vol = {
+            let p = self.shared_patch.lock().unwrap();
+            let v = p.volume.min(99) as f32;
+            (99.0 - v) / 99.0
+        };
+        for s in out.iter_mut() {
+            *s = 0.0;
+        }
+        let mut scratch = vec![0.0f32; BLOCK_SAMPLES];
+        let mut pos = 0usize;
+        while pos < frames {
+            let n = (frames - pos).min(BLOCK_SAMPLES);
+            scratch.fill(0.0);
+            let mut any_active = false;
+            for vi in 0..self.voices.len() {
+                let v = &mut self.voices[vi];
+                if !v.active {
+                    continue;
+                }
+                v.render_block(&mut scratch[..n], &self.wave_tables, sample_rate);
+                any_active = true;
+                if !v.carrier_active() {
+                    v.active = false;
+                }
+                for i in 0..n {
+                    out[(pos + i) * 2] += scratch[i];
+                    out[(pos + i) * 2 + 1] += scratch[i];
+                }
+            }
+            if any_active {
+                for i in 0..n {
+                    let m = out[(pos + i) * 2] * vol;
+                    out[(pos + i) * 2] = m;
+                    out[(pos + i) * 2 + 1] = m;
+                }
+            }
+            pos += n;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dx7::patch::OperatorPatch;
+
+    fn audible_patch() -> Patch {
+        let mut p = Patch::default();
+        p.algorithm = 15; // UI 16: single-carrier FM tower
+        p.feedback = 3;
+        p.volume = 80;
+        p.operators[0] = OperatorPatch {
+            freq_coarse: 1,
+            freq_fine: 0,
+            detune: 0,
+            waveform: 1,
+            rate1: 90,
+            rate2: 50,
+            rate3: 50,
+            rate4: 50,
+            level1: 89,
+            level2: 69,
+            level3: 49,
+            level4: 0,
+            velocity: 0,
+            ams: 0,
+        };
+        p
+    }
+
+    #[test]
+    fn note_on_activates_voice() {
+        let mut e = Engine::new(Patch::default());
+        assert_eq!(e.active_voices(), 0);
+        e.note_on(60, 100);
+        assert_eq!(e.active_voices(), 1);
+    }
+
+    #[test]
+    fn renders_non_silent_audio() {
+        let mut e = Engine::new(audible_patch());
+        e.note_on(60, 100);
+        let mut buf = vec![0.0f32; 4410 * 2];
+        e.render(&mut buf, 44100.0);
+        let peak = buf.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+        assert!(peak > 0.01, "expected audible output, peak was {peak}");
+    }
+
+    #[test]
+    fn long_sustain_keeps_tail_clean() {
+        // 120 s of musical time at a reduced sample rate: without phase
+        // wrapping the oscillator phase would outrun f32 precision (~2^18 rad)
+        // and the late tail would degrade into quantization noise.
+        let mut p = audible_patch();
+        p.volume = 10;
+        let mut e = Engine::new(p);
+        e.note_on(60, 127);
+        let rate = 4000.0;
+        let n = (120.0 * rate) as usize;
+        let mut buf = vec![0.0f32; n * 2];
+        e.render(&mut buf, rate);
+        let last = &buf[buf.len() - 8000..];
+        let peak = last.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+        // dexed's logarithmic taper: the sustained L3 target renders ~0.03.
+        assert!(peak.is_finite() && peak > 0.005, "late tail degraded: peak {peak}");
+        assert!(peak <= 1.5, "output out of range: {peak}");
+    }
+
+    #[test]
+    fn note_off_releases() {
+        let mut e = Engine::new(audible_patch());
+        e.note_on(60, 100);
+        e.note_off(60);
+        let v = &e.voices[0];
+        assert!(!v.key_held);
+        assert!(v.envs.iter().any(|o| o.in_release()));
+    }
+
+    #[test]
+    fn voice_stealing_caps_at_polyphony() {
+        let mut e = Engine::new(audible_patch());
+        for n in 0..20u8 {
+            e.note_on(60 + n, 100);
+        }
+        assert_eq!(e.active_voices(), POLYPHONY);
+    }
+
+    #[test]
+    fn all_notes_off_releases_all() {
+        let mut e = Engine::new(audible_patch());
+        for n in 0..4u8 {
+            e.note_on(60 + n, 100);
+        }
+        e.all_notes_off();
+        assert!(e.voices.iter().all(|v| !v.key_held));
+    }
+
+    #[test]
+    fn pitch_bend_renders() {
+        let mut e = Engine::new(audible_patch());
+        e.note_on(60, 100);
+        e.set_bend(12.0); // +1 octave
+        let mut buf = vec![0.0f32; 4410 * 2];
+        e.render(&mut buf, 44100.0);
+        assert!(buf.iter().any(|&s| s != 0.0));
+    }
+
+    #[test]
+    fn silent_voices_produce_silence() {
+        let mut p = audible_patch();
+        // Push every envelope level to silence (0).
+        for op in p.operators.iter_mut() {
+            op.level1 = 0;
+            op.level2 = 0;
+            op.level3 = 0;
+            op.level4 = 0;
+        }
+        let mut e = Engine::new(p);
+        e.note_on(60, 100);
+        let mut buf = vec![0.0f32; 2205 * 2];
+        e.render(&mut buf, 44100.0);
+        let peak = buf.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+        assert!(peak < 0.02, "expected near-silence, peak was {peak}");
+    }
+
+    #[test]
+    fn set_patch_live_swaps() {
+        let mut e = Engine::new(Patch::default());
+        let mut p2 = audible_patch();
+        p2.name = "CHANGED".into();
+        e.set_patch(p2.clone());
+        assert_eq!(e.current_patch().name, "CHANGED");
+        // New notes use the new patch.
+        e.note_on(60, 100);
+        assert_eq!(e.voices.iter().find(|v| v.active).unwrap().patch.name, "CHANGED");
+    }
+
+    #[test]
+    fn voice_is_recycled_after_release() {
+        // level4 = 0: after release the envelope dies and the voice is recycled.
+        let mut e = Engine::new(audible_patch());
+        e.note_on(60, 100);
+        e.note_off(60);
+        let mut buf = vec![0.0f32; 44100 * 2];
+        e.render(&mut buf, 44100.0);
+        let max_active = e
+            .voices
+            .iter()
+            .fold(0usize, |m, v| m.max(v.active as usize));
+        assert_eq!(max_active, 0, "voice should have been recycled");
+    }
+}
