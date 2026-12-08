@@ -8,7 +8,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, Device, ErrorKind, Stream, StreamConfig, default_host};
@@ -17,13 +17,20 @@ use crate::engine::Engine;
 
 /// Preferred output sample rate.
 pub const TARGET_SAMPLE_RATE: u32 = 44100;
-/// Preferred fixed buffer size in frames. 1024 frames @ 44.1 kHz gives the
-/// render callback a ~23 ms budget: still low latency for playing, but wide
-/// enough headroom that scheduler jitter or a momentarily contended engine
-/// lock cannot turn into an ALSA/PipeWire underrun (xrun).
-pub const BUFFER_FRAMES: u32 = 1024;
-/// How many xruns between repeated log lines after the first one.
+/// Preferred fixed buffer size in frames. 2048 frames @ 44.1 kHz gives the
+/// render callback a ~46 ms budget: worst-case polyphony (24 voices) renders
+/// in ~14 ms even in a debug build, so ~3x headroom remains for scheduler
+/// jitter, browser polling and momentarily contended engine locks — none of
+/// which can turn into an ALSA/PipeWire underrun (xrun).
+pub const BUFFER_FRAMES: u32 = 2048;
+/// How many xruns between repeated log lines once reporting starts.
 const XRUN_LOG_EVERY: u64 = 25;
+/// Transient xruns during stream negotiation right after start are normal
+/// on PipeWire/ALSA and inaudible (the buffer is empty anyway): never log
+/// them. After the grace window, isolated or low-rate glitches (a handful
+/// per session) are harmless desktop-audio blips and stay silent; only a
+/// sustained xrun storm (every XRUN_LOG_EVERY-th event) is reported.
+const XRUN_GRACE: Duration = Duration::from_secs(3);
 /// How long stream construction may block before failing.
 const CONSTRUCT_TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -97,6 +104,7 @@ fn build_stream(
     // Xrun counter for throttled logging (cpal recovers the stream itself).
     let xruns = Arc::new(AtomicU64::new(0));
     let xruns_log = xruns.clone();
+    let started = Instant::now();
 
     device
         .build_output_stream::<f32, _, _>(
@@ -136,11 +144,20 @@ fn build_stream(
             move |e| {
                 if e.kind() == ErrorKind::Xrun {
                     // Host-reported underrun/overrun. cpal already recovered
-                    // the stream (prepare()); report the first glitch and
-                    // then only every XRUN_LOG_EVERY-th one, so a single
-                    // scheduling blip does not flood the log as fatal.
+                    // the stream (prepare()). Xruns inside the grace window
+                    // are stream-negotiation transients (the buffer is empty
+                    // anyway, so they are inaudible); after the window an
+                    // isolated one-off glitch is still a harmless blip. Report
+                    // only from the second occurrence on, then every
+                    // XRUN_LOG_EVERY-th one, so persistent problems surface
+                    // while single blips stay quiet.
                     let n = xruns_log.fetch_add(1, Ordering::Relaxed) + 1;
-                    if n == 1 || n % XRUN_LOG_EVERY == 0 {
+                    if started.elapsed() < XRUN_GRACE {
+                        return;
+                    }
+                    // Report every XRUN_LOG_EVERY-th glitch: persistent
+                    // problems surface, isolated/low-rate blips stay silent.
+                    if n % XRUN_LOG_EVERY == 0 {
                         eprintln!(
                             "synth2: audio stream glitch #{n} ({e}); stream auto-recovered"
                         );

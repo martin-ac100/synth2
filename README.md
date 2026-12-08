@@ -14,7 +14,7 @@ to ringing notes.
 - Browser GUI (embedded HTML/CSS/JS) with a piano keyboard, knobs and transport controls
 - Terminal UI (ratatui) with full keyboard/mouse control
 - MIDI input over midir (hardware ports plus an optional virtual `synth2` port on Unix), including note on/off, pitch bend, all-notes-off and program change → preset
-- Audio output via cpal / ALSA (PipeWire through pipewire-alsa), 44.1 kHz stereo with a 1024-frame buffer; the render callback runs at real-time priority (cpal `realtime` feature) so playback stays glitch-free under desktop load
+- Audio output via cpal / ALSA (PipeWire through pipewire-alsa), 44.1 kHz stereo with a 2048-frame buffer; the render callback runs at real-time priority (cpal `realtime` feature) so playback stays glitch-free under desktop load
 - Offline render modes: full chord-progression WAV render, single-note WAV render, preset export to JSON
 
 ## Architecture
