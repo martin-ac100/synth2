@@ -82,6 +82,10 @@ impl Default for OperatorPatch {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Patch {
     pub name: String,
+    /// Instrument group for bank browsing (e.g. "piano", "e.piano",
+    /// "organ", "strings", "synth"). Empty for user patches.
+    #[serde(default)]
+    pub group: String,
     /// Algorithm index 0..=31 (displayed as 1..=32).
     pub algorithm: u8,
     /// Feedback amount 0..=7, applied to the algorithm's feedback edge.
@@ -107,6 +111,7 @@ impl Default for Patch {
     fn default() -> Self {
         Self {
             name: "INIT PATCH".into(),
+            group: String::new(),
             algorithm: 0,
             feedback: 3,
             lfo_speed: 30,
@@ -169,6 +174,7 @@ impl Patch {
     /// disk or MIDI program changes).
     pub fn sanitize(&mut self) {
         self.name.truncate(32);
+        self.group.truncate(16);
         self.algorithm = self.algorithm.min(NUM_ALGORITHMS as u8 - 1);
         self.feedback = self.feedback.min(7);
         self.lfo_speed = self.lfo_speed.min(99);
@@ -205,6 +211,7 @@ pub fn preset_names() -> Vec<String> {
 pub static PRESETS: LazyLock<Vec<Patch>> = LazyLock::new(|| vec![
     Patch {
         name: "E.PIANO 1".into(),
+        group: "e.piano".into(),
         algorithm: 1, // UI 2: OP2->OP1 with OP2 feedback
         feedback: 5,
         lfo_speed: 30,
@@ -228,6 +235,7 @@ pub static PRESETS: LazyLock<Vec<Patch>> = LazyLock::new(|| vec![
     },
     Patch {
         name: "BASS 1".into(),
+        group: "synth".into(),
         algorithm: 1, // UI 2
         feedback: 6,
         lfo_speed: 20,
@@ -249,6 +257,7 @@ pub static PRESETS: LazyLock<Vec<Patch>> = LazyLock::new(|| vec![
     },
     Patch {
         name: "POLY PAD".into(),
+        group: "synth".into(),
         algorithm: 18, // UI 19: OP2->OP1, OP3->OP2, OP6->OP4+OP5
         feedback: 2,
         lfo_speed: 28,
@@ -274,6 +283,7 @@ pub static PRESETS: LazyLock<Vec<Patch>> = LazyLock::new(|| vec![
     },
     Patch {
         name: "BRASS 1".into(),
+        group: "synth".into(),
         algorithm: 15, // UI 16: pure FM tower into OP1
         feedback: 5,
         lfo_speed: 26,
@@ -293,6 +303,7 @@ pub static PRESETS: LazyLock<Vec<Patch>> = LazyLock::new(|| vec![
     },
     Patch {
         name: "GLASS KEY".into(),
+        group: "synth".into(),
         algorithm: 21, // UI 22: OP2->OP1, OP6->OP3+OP4+OP5
         feedback: 4,
         lfo_speed: 24,
@@ -317,6 +328,7 @@ pub static PRESETS: LazyLock<Vec<Patch>> = LazyLock::new(|| vec![
         // flat sustained envelopes, quick keys and a touch of detune
         // between layers for ensemble shimmer.
         name: "LIVE FOREVER ORGAN".into(),
+        group: "organ".into(),
         algorithm: 23, // UI 24: carriers OP1..OP5; OP6 -> OP3/4/5 (silenced)
         feedback: 0,
         lfo_speed: 22,
@@ -348,6 +360,7 @@ pub static PRESETS: LazyLock<Vec<Patch>> = LazyLock::new(|| vec![
         // section sheen. Punchy attack with a small scoop, velocity-driven
         // brightness and a hint of delayed vibrato.
         name: "BREAK FREE BRASS".into(),
+        group: "synth".into(),
         algorithm: 21, // UI 22: OP2->OP1; OP6->OP3+OP4+OP5; fb OP6
         feedback: 5,
         lfo_speed: 24,

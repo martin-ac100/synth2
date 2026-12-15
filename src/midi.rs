@@ -13,7 +13,7 @@ pub use midir::MidiInputConnection;
 #[cfg(unix)]
 use midir::ext::VirtualInput;
 
-use crate::dx7::patch::PRESETS;
+use crate::dx7::patch::{Patch, PRESETS};
 use crate::engine::Engine;
 
 /// Pitch bend range in semitones for full 14-bit deflection (GM standard).
@@ -39,6 +39,10 @@ pub enum MidiEvent {
 }
 
 /// Apply a decoded event to the engine (omni: all channels accepted).
+///
+/// Program changes load from the embedded factory presets ([`PRESETS`]);
+/// the live server routes program changes through its loaded instrument
+/// bank instead (see [`MidiHandler`]).
 pub fn apply_event(engine: &mut Engine, ev: MidiEvent) {
     match ev {
         MidiEvent::NoteOn { note, velocity } => engine.note_on(note, velocity),
@@ -203,8 +207,11 @@ pub struct MidiHandler {
     parser: Parser,
     engine: Arc<Mutex<Engine>>,
     status: Arc<Mutex<MidiStatus>>,
+    /// The active instrument bank (loaded from disk at startup, or the
+    /// embedded factory bank). ProgramChange 0..=127 indexes into it.
+    bank: Arc<Vec<Patch>>,
     /// Preset slot shared with the server: a ProgramChange that loads a
-    /// built-in preset records its index here, so the GUI/TUI preset
+    /// bank instrument records its index here, so the GUI/TUI preset
     /// selector stays in sync with hardware controllers.
     preset: Arc<Mutex<Option<usize>>>,
 }
@@ -216,16 +223,24 @@ impl MidiHandler {
             self.parser.push(b, &mut evs);
         }
         for ev in evs {
-            if let Ok(mut engine) = self.engine.lock() {
-                apply_event(&mut engine, ev.clone());
-            }
-            if let MidiEvent::ProgramChange { program } = &ev {
-                // Mirror the engine-side patch load into the shared preset
-                // slot (out-of-range programs change nothing, so the slot
-                // keeps its previous value).
-                if (*program as usize) < PRESETS.len() {
-                    if let Ok(mut p) = self.preset.lock() {
-                        *p = Some(*program as usize);
+            match &ev {
+                MidiEvent::ProgramChange { program } => {
+                    // Load from the active bank and mirror the index into
+                    // the shared preset slot (out-of-range programs change
+                    // nothing, so the slot keeps its previous value).
+                    let p = *program as usize;
+                    if p < self.bank.len() {
+                        if let Ok(engine) = self.engine.lock() {
+                            engine.set_patch(self.bank[p].clone());
+                        }
+                        if let Ok(mut slot) = self.preset.lock() {
+                            *slot = Some(p);
+                        }
+                    }
+                }
+                _ => {
+                    if let Ok(mut engine) = self.engine.lock() {
+                        apply_event(&mut engine, ev.clone());
                     }
                 }
             }
@@ -264,11 +279,13 @@ pub fn note_name(note: u8) -> String {
 
 /// Connect to every hardware MIDI input port. Returns one connection per
 /// port (kept alive by the caller). Ports that fail to connect are skipped
-/// and reported in `failed`. `preset` is the shared preset slot the handlers
+/// and reported in `failed`. `bank` is the active instrument bank Program
+/// changes index into; `preset` is the shared preset slot the handlers
 /// record ProgramChange loads into.
 pub fn connect_hardware(
     engine: Arc<Mutex<Engine>>,
     status: Arc<Mutex<MidiStatus>>,
+    bank: Arc<Vec<Patch>>,
     preset: Arc<Mutex<Option<usize>>>,
 ) -> (Vec<MidiInputConnection<MidiHandler>>, Vec<String>) {
     let mut connections = Vec::new();
@@ -287,6 +304,7 @@ pub fn connect_hardware(
                 parser: Parser::new(),
                 engine: engine.clone(),
                 status: status.clone(),
+                bank: bank.clone(),
                 preset: preset.clone(),
             }) {
                 Ok(conn) => {
@@ -310,6 +328,7 @@ pub fn connect_hardware(
 pub fn create_virtual_port(
     engine: Arc<Mutex<Engine>>,
     status: Arc<Mutex<MidiStatus>>,
+    bank: Arc<Vec<Patch>>,
     preset: Arc<Mutex<Option<usize>>>,
     port_name: &str,
 ) -> Result<MidiInputConnection<MidiHandler>, String> {
@@ -324,6 +343,7 @@ pub fn create_virtual_port(
                 parser: Parser::new(),
                 engine: engine.clone(),
                 status: status.clone(),
+                bank: bank.clone(),
                 preset: preset.clone(),
             },
         )

@@ -233,6 +233,24 @@ body { display: flex; align-items: center; justify-content: center; padding: 14p
   outline: 2px solid var(--focus-ring); outline-offset: 1px;
 }
 
+/* group tabs + jump-to-instrument dropdown */
+.group-bar { display: flex; gap: 4px; flex-wrap: wrap; }
+.group-bar button {
+  font-size: 10px; font-weight: 700; letter-spacing: 1px;
+  color: var(--steel); background: #23243a;
+  border: 1px solid #343758; border-radius: 6px; padding: 6px 8px;
+  cursor: pointer; text-transform: uppercase;
+}
+.group-bar button:hover { background: #2e3050; color: #fff; }
+.group-bar button.active { background: var(--amber); color: #14151f; border-color: var(--amber); }
+.preset-select {
+  font-size: 11px; font-weight: 600; letter-spacing: 0.5px;
+  color: var(--steel); background: #262840;
+  border: 1px solid #343758; border-radius: 6px; padding: 8px;
+  max-width: 230px; cursor: pointer;
+}
+.preset-select:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+
 /* ── keyboard ────────────────────────────────────────────────────────── */
 .keyboard-section { grid-column: 1 / -1; background: #171824; border: 1px solid #24263a; border-radius: 10px; padding: 10px 12px 12px; }
 .keyboard {

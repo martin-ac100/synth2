@@ -20,8 +20,9 @@ use ratatui::Frame;
 use crate::client::Client;
 use crate::edit::{field_get, field_set, lfo_get, lfo_set, sanitize_name, OP_FIELDS, LFO_FIELDS, LFO_WAVE_NAMES};
 use crate::dx7::algorithm::ALGORITHMS;
+use crate::dx7::bank::{factory_bank, GROUPS};
 use crate::dx7::operator::EgTargets;
-use crate::dx7::patch::{OperatorPatch, Patch, PRESETS};
+use crate::dx7::patch::{OperatorPatch, Patch};
 
 // ---------------------------------------------------------------- theme ---
 
@@ -267,6 +268,11 @@ pub struct App {
     pub device: String,
     pub ports: usize,
     pub preset_index: Option<usize>,
+    /// Cached instrument bank (full patches): fetched once from the server
+    /// at startup, or the embedded factory bank when offline.
+    pub bank: Vec<Patch>,
+    /// Group filter for preset browsing: index into `GROUPS`, `None` = all.
+    pub group: Option<usize>,
     /// Selected operator 0..=5.
     pub sel_op: usize,
     /// Selected operator field 0..14.
@@ -299,6 +305,8 @@ impl App {
             device: String::new(),
             ports: 0,
             preset_index: None,
+            bank: factory_bank(),
+            group: None,
             sel_op: 0,
             sel_field: 0,
             lfo_mode: false,
@@ -343,6 +351,27 @@ impl App {
             }
         } else {
             self.message = "server offline".into();
+        }
+    }
+
+    /// Cache the server's instrument bank (full patches) for optimistic
+    /// local preset loading. Called once at startup; keeps the embedded
+    /// factory bank when the server is unreachable.
+    pub fn load_bank(&mut self) {
+        let Some(v) = self.client.bank() else {
+            return;
+        };
+        let Some(arr) = v.as_array() else {
+            return;
+        };
+        let bank: Vec<Patch> = arr
+            .iter()
+            .filter_map(|e| e.get("patch"))
+            .filter_map(|p| serde_json::from_value::<Patch>(p.clone()).ok())
+            .collect();
+        if !bank.is_empty() {
+            self.message = format!("bank: {} instruments", bank.len());
+            self.bank = bank;
         }
     }
 
@@ -392,6 +421,8 @@ impl App {
             KeyCode::Char('-') => self.volume(-5),
             KeyCode::Char(',') => self.cycle_preset(-1),
             KeyCode::Char('.') => self.cycle_preset(1),
+            KeyCode::Char('g') => self.cycle_group(1),
+            KeyCode::Char('G') => self.cycle_group(-1),
             KeyCode::Char('s') => self.open_save_prompt(),
             KeyCode::Char('o') => {
                 self.prompt = Some(Prompt::Load { input: String::new() });
@@ -586,17 +617,65 @@ impl App {
         }
     }
 
-    fn cycle_preset(&mut self, dir: i32) {
-        let cur = self.preset_index;
-        let n = PRESETS.len() as i32;
-        let cur_i = cur.unwrap_or(0) as i32;
-        let next = (cur_i + dir).rem_euclid(n) as usize;
-        if let Some(patch) = PRESETS.get(next) {
+    /// Load the bank instrument at `index` (optimistically local + server).
+    fn cycle_to(&mut self, index: usize) {
+        if let Some(patch) = self.bank.get(index) {
             self.patch = patch.clone();
-            self.preset_index = Some(next);
+            self.preset_index = Some(index);
             self.message = format!("preset: {}", patch.name);
         }
-        let _ = self.client.preset(next);
+        let _ = self.client.preset(index);
+    }
+
+    /// Cycle presets, wrapping within the current group filter (`self.group`).
+    fn cycle_preset(&mut self, dir: i32) {
+        let idxs = self.group_indices();
+        if idxs.is_empty() {
+            return;
+        }
+        let cur = self
+            .preset_index
+            .and_then(|i| idxs.iter().position(|&x| x == i));
+        let pos = match cur {
+            Some(p) => (p as i32 + dir).rem_euclid(idxs.len() as i32) as usize,
+            None => 0,
+        };
+        self.cycle_to(idxs[pos]);
+    }
+
+    /// Bank indices matching the current group filter (all when unset).
+    fn group_indices(&self) -> Vec<usize> {
+        self.bank
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| match self.group {
+                Some(g) => p.group == GROUPS[g],
+                None => true,
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Cycle the group filter and jump to the first instrument of that group.
+    fn cycle_group(&mut self, dir: i32) {
+        let n = GROUPS.len() as i32;
+        let cur = match self.group {
+            Some(g) => g as i32,
+            // From "all": forward enters the first group, backward the last.
+            None => {
+                if dir > 0 {
+                    -1
+                } else {
+                    n
+                }
+            }
+        };
+        let g = (cur + dir).rem_euclid(n) as usize;
+        self.group = Some(g);
+        if let Some(i) = self.bank.iter().position(|p| p.group == GROUPS[g]) {
+            self.cycle_to(i);
+            self.message = format!("group: {}", GROUPS[g]);
+        }
     }
 
     fn audition_note(&mut self) {
@@ -721,6 +800,19 @@ fn draw_header(app: &App, f: &mut Frame, area: Rect) {
         Span::styled("○ ", Style::new().fg(DIM))
     };
 
+    // "ORGAN 3/26": the loaded instrument's group and its position within it.
+    let group_label = app.preset_index.and_then(|i| {
+        let p = app.bank.get(i)?;
+        let pos = 1 + app.bank.iter().take(i).filter(|q| q.group == p.group).count();
+        let total = app.bank.iter().filter(|q| q.group == p.group).count();
+        Some(format!(
+            "{} {}/{} ",
+            p.group.to_uppercase(),
+            pos,
+            total
+        ))
+    });
+
     let mut spans = vec![
         Span::styled(" ◆ SYNTH2 ", Style::new().fg(ACCENT2).add_modifier(Modifier::BOLD)),
         Span::styled("dx7 fm ", Style::new().fg(DIM)),
@@ -733,6 +825,9 @@ fn draw_header(app: &App, f: &mut Frame, area: Rect) {
         ports,
         Span::styled(format!("{} ev ", app.events), Style::new().fg(DIM)),
     ];
+    if let Some(label) = group_label {
+        spans.push(Span::styled(label, Style::new().fg(ACCENT)));
+    }
     if !app.device.is_empty() {
         spans.push(Span::styled(
             format!("│ {} ", app.device),
@@ -1019,7 +1114,7 @@ fn draw_voice_lfo(app: &App, f: &mut Frame, area: Rect, _rows: &[Rect]) {
 }
 
 fn draw_footer(app: &App, f: &mut Frame, area: Rect) {
-    let help = "1-6 op · Tab field · ←→ ±1 · ↑↓ ±5 · [ ] alg · f/F fb · l lfo · +/- vol · ,. preset · s save · o load · r audition · q quit · mouse: click/scroll/drag";
+    let help = "1-6 op · Tab field · ←→ ±1 · ↑↓ ±5 · [ ] alg · f/F fb · l lfo · +/- vol · g/G group · ,. preset · s save · o load · r audition · q quit · mouse: click/scroll/drag";
     let [help_area, msg_area] = Layout::horizontal([Constraint::Min(20), Constraint::Length(44)])
         .areas(area);
     f.render_widget(
@@ -1195,14 +1290,45 @@ mod tests {
     }
 
     #[test]
-    fn preset_cycle_loads_static_preset_locally() {
+    fn preset_cycle_walks_the_bank_locally() {
         let mut app = offline_app();
+        // First '.' enters the bank at index 0; ',' wraps to the end.
         app.handle_key(KeyCode::Char('.'), KeyModifiers::NONE);
-        assert_eq!(app.preset_index, Some(1));
-        assert_eq!(app.patch.name, PRESETS[1].name);
-        app.handle_key(KeyCode::Char(','), KeyModifiers::NONE);
         assert_eq!(app.preset_index, Some(0));
-        assert_eq!(app.patch.name, PRESETS[0].name);
+        assert_eq!(app.patch.name, app.bank[0].name);
+        app.handle_key(KeyCode::Char(','), KeyModifiers::NONE);
+        assert_eq!(app.preset_index, Some(app.bank.len() - 1));
+        assert_eq!(app.patch.name, app.bank[app.bank.len() - 1].name);
+    }
+
+    #[test]
+    fn group_keys_jump_to_group_first_instrument() {
+        let mut app = offline_app();
+        // From "all": forward enters the first group (piano), backward the last.
+        app.handle_key(KeyCode::Char('g'), KeyModifiers::NONE);
+        assert_eq!(app.group, Some(0));
+        assert_eq!(app.patch.group, "piano");
+        assert_eq!(app.preset_index, Some(app.bank.iter().position(|p| p.group == "piano").unwrap()));
+        app.handle_key(KeyCode::Char('G'), KeyModifiers::NONE);
+        assert_eq!(app.group, Some(4)); // wraps piano -> synth
+        assert_eq!(app.patch.group, "synth");
+    }
+
+    #[test]
+    fn preset_cycle_stays_within_group_filter() {
+        let mut app = offline_app();
+        app.handle_key(KeyCode::Char('g'), KeyModifiers::NONE); // piano
+        let first = app.preset_index.unwrap();
+        let piano_count = app.bank.iter().filter(|p| p.group == "piano").count();
+        // Walk through the whole piano group and back: never leaves it.
+        for _ in 0..piano_count {
+            app.handle_key(KeyCode::Char('.'), KeyModifiers::NONE);
+            assert_eq!(app.patch.group, "piano");
+        }
+        assert_eq!(app.preset_index, Some(first)); // wrapped around
+        app.handle_key(KeyCode::Char(','), KeyModifiers::NONE);
+        assert_eq!(app.patch.group, "piano");
+        assert_eq!(app.preset_index, Some(first + piano_count - 1));
     }
 
     #[test]

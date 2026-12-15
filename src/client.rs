@@ -54,6 +54,12 @@ impl Client {
         self.get("/api/status")
     }
 
+    /// GET /api/bank — the full instrument bank with complete patches
+    /// (cached once by the TUI for optimistic local preset loading).
+    pub fn bank(&self) -> Option<Value> {
+        self.get("/api/bank")
+    }
+
     /// Apply a partial patch (any of name/algorithm/feedback/volume/lfo.*).
     pub fn patch(&self, body: &Value) -> Option<Value> {
         self.post("/api/patch", body)

@@ -6,8 +6,10 @@
 //! with pitch/amplitude modulation and delay, and 16-voice polyphony.
 
 pub mod algorithm;
+pub mod bank;
 pub mod operator;
 pub mod patch;
 
 pub use algorithm::{Algorithm, ALGORITHMS};
+pub use bank::{factory_bank, load_bank, write_bank, GROUPS};
 pub use patch::{Patch, OperatorPatch, PRESETS, preset_names};

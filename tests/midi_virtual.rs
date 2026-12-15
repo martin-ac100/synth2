@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use midir::MidiOutput;
-use synth2::dx7::patch::{Patch, PRESETS};
+use synth2::dx7::bank::factory_bank;
+use synth2::dx7::patch::Patch;
 use synth2::engine::Engine;
 use synth2::midi::{MidiStatus, create_virtual_port};
 
@@ -15,10 +16,11 @@ use synth2::midi::{MidiStatus, create_virtual_port};
 fn virtual_port_roundtrip() {
     let engine = Arc::new(Mutex::new(Engine::new(Patch::default())));
     let status = Arc::new(Mutex::new(MidiStatus::default()));
+    let bank = Arc::new(factory_bank());
     let preset = Arc::new(Mutex::new(None));
     let port_name = format!("synth2-test-{}", std::process::id());
 
-    let conn = match create_virtual_port(engine.clone(), status.clone(), preset.clone(), &port_name) {
+    let conn = match create_virtual_port(engine.clone(), status.clone(), bank.clone(), preset.clone(), &port_name) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("skipping virtual-port test: {e}");
@@ -73,7 +75,7 @@ fn virtual_port_roundtrip() {
     // Program change: 0xC0 <program>. An in-range program must mirror into
     // the shared preset slot (keeps the GUI/TUI selector in sync).
     let program = 0u8;
-    assert!((program as usize) < PRESETS.len(), "test premise: no presets");
+    assert!((program as usize) < bank.len(), "test premise: empty bank");
     tx.send(&[0xC0, program]).expect("send program change");
     let deadline = Instant::now() + Duration::from_secs(3);
     while preset.lock().unwrap().is_none() {

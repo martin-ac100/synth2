@@ -43,6 +43,9 @@ const NOTE_NAMES = ["C","C#","D","D#","E","F","F#","G","G#","A","A#","B"];
 const WHITE_PC = [0, 2, 4, 5, 7, 9, 11];   // C D E F G A B
 const BLACK_PC = [1, 3, 6, 8, 10];           // C# D# F# G# A#
 
+/* Instrument groups (mirrors src/dx7/bank.rs GROUPS — authoritative). */
+const GROUPS = ["piano", "e.piano", "organ", "strings", "synth"];
+
 /* ── state ───────────────────────────────────────────────────────────── */
 const state = {
   last: null,
@@ -52,6 +55,12 @@ const state = {
   selLfo: 0,
   pressedKeys: new Set(),
   hoverOp: -1,
+  /* Group filter for preset browsing: null = all groups, else a GROUPS name. */
+  group: null,
+  /* Cache key for the preset dropdown so it only rebuilds when the bank
+   * (or its filter) actually changes — keeps the <select> stable while the
+   * user interacts with it. */
+  presetsKey: "",
 };
 
 /* ── helpers ────────────────────────────────────────────────────────── */
@@ -108,6 +117,8 @@ function render() {
   const s = state.last;
   if (!s) return;
   renderLCD(s);
+  renderGroups(s);
+  renderPresetSelect(s);
   renderOps(s);
   renderEditor(s);
   renderKeyboardState();
@@ -119,7 +130,10 @@ function renderLCD(s) {
   const presetName = s.preset_index != null && s.presets
     ? s.presets[s.preset_index]?.name ?? null
     : null;
-  $("lcd-preset").textContent = presetName ? `PRESET ${s.preset_index + 1}` : "CUSTOM";
+  const n = s.presets?.length ?? 0;
+  $("lcd-preset").textContent = presetName && n
+    ? `PRESET ${s.preset_index + 1}/${n}`
+    : "CUSTOM";
   $("lcd-algo").textContent = `ALG ${(p?.algorithm ?? 0) + 1}`;
   $("lcd-fb").textContent = `FB ${p?.feedback ?? 0}`;
   $("lcd-vol").textContent = `VOL ${p?.volume ?? 0}`;
@@ -370,7 +384,7 @@ const KB_MAP = {
 
 function keyAction(e) {
   const t = e.target;
-  if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
+  if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)) return;
   const key = e.key.toLowerCase();
   if (!("awsedftgyhujk".includes(key) && e.key.length === 1)) {
     if (e.type === "keydown" && !e.repeat) {
@@ -381,6 +395,10 @@ function keyAction(e) {
       else if (key === "arrowdown") adjustSelected(-5);
       else if (key === "tab") { e.preventDefault(); nextField(); }
       else if (key === "enter") { e.preventDefault(); $("audition").click(); }
+      else if (key === "[") cycleGroup(-1);
+      else if (key === "]") cycleGroup(1);
+      else if (key === ",") cyclePreset(-1);
+      else if (key === ".") cyclePreset(1);
     }
     return;
   }
@@ -485,6 +503,11 @@ function flash(msg) {
 function wireTransport() {
   $("preset-prev").addEventListener("click", () => cyclePreset(-1));
   $("preset-next").addEventListener("click", () => cyclePreset(1));
+  $("preset-select").addEventListener("change", (e) => {
+    const index = Number(e.target.value);
+    if (!Number.isInteger(index)) return;
+    api("/api/preset", { index }).catch(console.error).then(() => refresh().then(render));
+  });
   $("audition").addEventListener("click", () => api("/api/audition").catch(console.error));
   $("all-notes-off").addEventListener("click", () => api("/api/all-notes-off").catch(console.error));
   $("save").addEventListener("click", () => openModal("save"));
@@ -507,13 +530,87 @@ function wireTransport() {
   $("modal-backdrop").addEventListener("click", (e) => { if (e.target === e.currentTarget) closeModal(); });
 }
 
+/* ── instrument groups ───────────────────────────────────────────────── */
+/* Bank instruments carry a `group` field (piano / e.piano / organ / strings
+ * / synth). The tab bar filters the preset dropdown; ◀▶ PRESET and , . cycle
+ * within the active group; [ ] jumps between groups. */
+
+function filteredPresets(s) {
+  if (!s || !s.presets) return [];
+  return state.group == null ? s.presets : s.presets.filter((p) => p.group === state.group);
+}
+
+function buildGroupBar() {
+  const bar = $("group-bar");
+  bar.innerHTML = "";
+  const mk = (label, value, title) => {
+    const b = document.createElement("button");
+    b.textContent = label;
+    b.dataset.group = value === null ? "" : value;
+    b.title = title;
+    b.setAttribute("role", "tab");
+    b.addEventListener("click", () => setGroup(value));
+    bar.appendChild(b);
+  };
+  mk("ALL", null, "All instrument groups");
+  for (const g of GROUPS) mk(g.toUpperCase(), g, `Show ${g} instruments`);
+}
+
+function renderGroups(s) {
+  const counts = {};
+  for (const p of s.presets ?? []) counts[p.group] = (counts[p.group] ?? 0) + 1;
+  for (const b of $("group-bar").children) {
+    const g = b.dataset.group || null;
+    const active = (state.group ?? null) === g;
+    b.classList.toggle("active", active);
+    b.setAttribute("aria-selected", String(active));
+    b.textContent = g === null
+      ? `ALL ${s.presets?.length ?? 0}`
+      : `${g.toUpperCase()} ${counts[g] ?? 0}`;
+  }
+}
+
+function renderPresetSelect(s) {
+  const sel = $("preset-select");
+  const list = filteredPresets(s);
+  const key = `${state.group ?? "all"}|${list.map((p) => p.index + ":" + p.name).join("|")}`;
+  if (key !== state.presetsKey) {
+    state.presetsKey = key;
+    sel.innerHTML = "";
+    for (const p of list) {
+      const opt = document.createElement("option");
+      opt.value = String(p.index);
+      opt.textContent = `${String(p.index + 1).padStart(3, " ")} · ${p.name}`;
+      sel.appendChild(opt);
+    }
+  }
+  if (s.preset_index != null && list.some((p) => p.index === s.preset_index)) {
+    sel.value = String(s.preset_index);
+  } else {
+    sel.value = "";
+  }
+}
+
+function setGroup(g) {
+  state.group = g;
+  render();
+}
+
+function cycleGroup(dir) {
+  const n = GROUPS.length;
+  const cur = state.group == null ? -1 : GROUPS.indexOf(state.group);
+  const next = cur < 0 ? (dir > 0 ? 0 : n - 1) : (cur + dir + n) % n;
+  state.group = GROUPS[next];
+  render();
+}
+
 function cyclePreset(dir) {
   const s = state.last;
-  if (!s || !s.presets) return;
-  const n = s.presets.length;
-  if (!n) return;
-  const idx = s.preset_index == null ? 0 : ((s.preset_index + dir) % n + n) % n;
-  api("/api/preset", { index: idx }).catch(console.error).then(() => refresh().then(render));
+  const list = filteredPresets(s);
+  if (!list.length) return;
+  const pos = s.preset_index == null ? -1 : list.findIndex((p) => p.index === s.preset_index);
+  const next = list[(pos + dir + list.length) % list.length] ?? list[0];
+  api("/api/preset", { index: next.index }).catch(console.error).then(() => refresh().then(render));
 }
 
 function cycleAlgorithm(delta) {
@@ -562,6 +659,7 @@ async function main() {
 
   buildKeyboard();
   bindKnob();
+  buildGroupBar();
   wireTransport();
 
   window.addEventListener("keydown", keyAction);

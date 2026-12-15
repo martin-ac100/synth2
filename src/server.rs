@@ -19,7 +19,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::dx7::patch::{Patch, PRESETS};
+use crate::dx7::patch::Patch;
 use crate::edit::{field_set, lfo_set, sanitize_name};
 use crate::engine::Engine;
 use crate::midi::{connect_hardware, create_virtual_port, MidiStatus};
@@ -44,6 +44,10 @@ pub struct AppState {
     /// Shared with the MIDI handlers so hardware ProgramChanges keep the
     /// GUI/TUI selector in sync.
     pub preset_index: Arc<Mutex<Option<usize>>>,
+    /// The active instrument bank: loaded from disk at startup (one JSON
+    /// file per instrument) or the embedded factory bank. Program changes
+    /// and the GUI/TUI selectors index into it.
+    pub bank: Arc<Vec<Patch>>,
     /// Audition generation counter: supersedes stale audition timers.
     pub audition_gen: AtomicU64,
     /// Audio-stream diagnostics: periods silenced by engine-lock contention
@@ -58,6 +62,7 @@ impl AppState {
         midi: Arc<Mutex<MidiStatus>>,
         device: String,
         preset_index: Arc<Mutex<Option<usize>>>,
+        bank: Arc<Vec<Patch>>,
     ) -> Self {
         Self {
             engine,
@@ -65,6 +70,7 @@ impl AppState {
             device,
             patches_dir: PathBuf::from("patches"),
             preset_index,
+            bank,
             audition_gen: AtomicU64::new(0),
             audio_contentions: None,
             audio_xruns: None,
@@ -87,11 +93,7 @@ impl AppState {
             "last_at": midi.last_at,
             "device": self.device,
             "ports": midi.ports.len(),
-            "presets": PRESETS
-                .iter()
-                .enumerate()
-                .map(|(i, p)| json!({ "index": i, "name": p.name }))
-                .collect::<Vec<_>>(),
+            "presets": presets_json(&self.bank),
             "preset_index": if preset_index == usize::MAX { Value::Null } else { json!(preset_index) },
         })
     }
@@ -336,7 +338,7 @@ async fn api_preset(
     State(state): State<Arc<AppState>>,
     Json(body): Json<PresetRequest>,
 ) -> Response {
-    let Some(preset) = PRESETS.get(body.index) else {
+    let Some(preset) = state.bank.get(body.index) else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "unknown preset index" }))).into_response();
     };
     let preset = preset.clone();
@@ -480,11 +482,27 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/save", post(api_save))
         .route("/api/load", post(api_load))
         .route("/api/presets", get(api_presets))
+        .route("/api/bank", get(api_bank))
         .with_state(state)
 }
 
-async fn api_presets() -> impl IntoResponse {
-    Json(presets_json())
+async fn api_presets(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(presets_json(&state.bank))
+}
+
+/// GET /api/bank — the full instrument bank with complete patches, so the
+/// TUI can cache it once for optimistic local preset loading.
+async fn api_bank(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(
+        state
+            .bank
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                json!({ "index": i, "name": p.name, "group": p.group, "patch": p })
+            })
+            .collect::<Vec<_>>(),
+    )
 }
 
 /// Build the store for the server: engine + MIDI connections + audio device.
@@ -497,12 +515,16 @@ pub struct RunningServer {
 pub fn start(
     patch: Patch,
     buffer_frames: u32,
+    bank: Vec<Patch>,
 ) -> (RunningServer, Vec<String>) {
     let engine = Arc::new(Mutex::new(Engine::new(patch)));
     let midi_status = Arc::new(Mutex::new(MidiStatus::default()));
     // Shared preset slot: written by the MIDI handlers on ProgramChange,
     // owned by AppState for the GUI/TUI selector.
     let preset_index = Arc::new(Mutex::new(None));
+    // Instrument bank: immutable after startup; MIDI program changes and
+    // the GUI/TUI selectors index into the same list.
+    let bank = Arc::new(bank);
 
     let audio = match crate::audio::start(engine.clone(), buffer_frames) {
         Ok(a) => {
@@ -528,6 +550,7 @@ pub fn start(
     let (mut conns, failed) = connect_hardware(
         engine.clone(),
         midi_status.clone(),
+        bank.clone(),
         preset_index.clone(),
     );
     for f in &failed {
@@ -538,6 +561,7 @@ pub fn start(
         match create_virtual_port(
             engine.clone(),
             midi_status.clone(),
+            bank.clone(),
             preset_index.clone(),
             "synth2",
         ) {
@@ -553,15 +577,15 @@ pub fn start(
         println!("synth2-server: midi: {} input port(s)", conns.len());
     }
 
-    let mut state = AppState::new(engine, midi_status, device, preset_index);
+    let mut state = AppState::new(engine, midi_status, device, preset_index, bank);
     if let Some(a) = audio.as_ref() {
         state.audio_contentions = Some(a.contentions.clone());
         state.audio_xruns = Some(a.xruns.clone());
     }
     let state = Arc::new(state);
-    // Show the matching built-in preset on the GUI when the boot patch is one.
+    // Show the matching bank instrument on the GUI when the boot patch is one.
     let boot_name = state.engine.lock().unwrap().current_patch().name.clone();
-    if let Some(i) = PRESETS.iter().position(|p| p.name == boot_name) {
+    if let Some(i) = state.bank.iter().position(|p| p.name == boot_name) {
         state.set_preset_index(Some(i));
     }
     let failed = failed;
@@ -575,11 +599,12 @@ pub fn start(
     )
 }
 
-/// Serialize presets for `/api/presets` (kept as a helper for tests).
-pub fn presets_json() -> Vec<Value> {
-    PRESETS
+/// Serialize a bank for `/api/presets` / `/api/state` (kept as a helper for
+/// tests): index, name and instrument group of every entry.
+pub fn presets_json(bank: &[Patch]) -> Vec<Value> {
+    bank
         .iter()
         .enumerate()
-        .map(|(i, p)| json!({ "index": i, "name": p.name }))
+        .map(|(i, p)| json!({ "index": i, "name": p.name, "group": p.group }))
         .collect()
 }

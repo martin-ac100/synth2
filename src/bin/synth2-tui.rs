@@ -31,6 +31,7 @@ fn main() {
     let client = Client::new(&host, port);
     let mut app = App::new(client);
     app.refresh();
+    app.load_bank();
 
     ratatui::run(|terminal| {
         let _ = execute!(std::io::stdout(), EnableMouseCapture);

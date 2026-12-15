@@ -6,8 +6,11 @@
 //!
 //! Usage:
 //!   synth2-server                     live mode: engine + MIDI + audio + GUI
-//!   synth2-server --preset N          start patch (preset index 0..=6)
+//!   synth2-server --preset N          start patch (bank index 0..=127)
 //!   synth2-server --patch FILE.json   start patch from a JSON file
+//!   synth2-server --bank DIR          instrument bank directory (default
+//!                                     instruments/; falls back to the
+//!                                     embedded factory bank when empty)
 //!   synth2-server --host 127.0.0.1 --port 7777   (defaults as shown)
 //!   synth2-server --buffer N          output buffer in frames (default 512;
 //!                                     lower = less latency, 0 = auto)
@@ -17,8 +20,13 @@
 //!   synth2-server --render-note NOTE [--velocity V] [--seconds N]
 //!                 [--note-off T] [--patch FILE.json] [--outfile FILE.wav]
 //!   synth2-server --export-presets [OUT.json]
+//!   synth2-server --export-bank [DIR]  write the factory bank as one JSON
+//!                 file per instrument (default instruments/)
 
 
+use std::path::Path;
+
+use synth2::dx7::bank;
 use synth2::dx7::patch::{Patch, PRESETS};
 use synth2::engine::Engine;
 use synth2::server::{build_router, start};
@@ -47,12 +55,29 @@ fn main() {
         return;
     }
 
+    if let Some(pos) = args.iter().position(|a| a == "--export-bank") {
+        let dir = args
+            .get(pos + 1)
+            .cloned()
+            .filter(|a| !a.starts_with("--"))
+            .unwrap_or_else(|| "instruments".into());
+        match bank::write_bank(Path::new(&dir), &bank::factory_bank()) {
+            Ok(n) => println!("exported {n} instruments -> {dir}/"),
+            Err(e) => {
+                eprintln!("synth2-server: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
     if let Some(pos) = args.iter().position(|a| a == "--render-note") {
         let note: u8 = args.get(pos + 1).and_then(|v| v.parse().ok()).unwrap_or(60);
         let velocity: u8 = flag_f32(&args, "--velocity").map(|v| v as u8).unwrap_or(100);
         let seconds = flag_f32(&args, "--seconds").unwrap_or(2.5);
         let note_off = flag_f32(&args, "--note-off").unwrap_or(1.0).min(seconds);
-        let patch = start_patch(&args);
+        let (bank, _) = load_bank(&args);
+        let patch = start_patch(&args, &bank);
         let out = flag(&args, "--outfile").unwrap_or_else(|| format!("note{note}.wav"));
         offline_render_note(&out, note, velocity, seconds, note_off, patch);
         return;
@@ -61,7 +86,8 @@ fn main() {
     if let Some(pos) = args.iter().position(|a| a == "--render") {
         let out = args.get(pos + 1).cloned().unwrap_or_else(|| "out.wav".into());
         let seconds = flag_f32(&args, "--seconds").unwrap_or(4.0);
-        let patch = start_patch(&args);
+        let (bank, _) = load_bank(&args);
+        let patch = start_patch(&args, &bank);
         offline_render(&out, seconds, patch);
         return;
     }
@@ -81,8 +107,23 @@ fn flag_f32(args: &[String], name: &str) -> Option<f32> {
     flag(args, name).and_then(|v| v.parse().ok())
 }
 
-/// Resolve the starting patch from `--preset` / `--patch` flags.
-fn start_patch(args: &[String]) -> Patch {
+/// Load the instrument bank: JSON files from `--bank DIR` (default
+/// `instruments/`), falling back to the embedded factory bank when the
+/// directory is missing or empty. Returns the bank plus a short label of
+/// where it came from (for the startup log).
+fn load_bank(args: &[String]) -> (Vec<Patch>, String) {
+    let dir = flag(args, "--bank").unwrap_or_else(|| "instruments".into());
+    let bank = bank::load_bank(Path::new(&dir));
+    if bank.is_empty() {
+        (bank::factory_bank(), "embedded factory bank".into())
+    } else {
+        (bank, format!("{dir}/"))
+    }
+}
+
+/// Resolve the starting patch from `--preset` / `--patch` flags. `--preset N`
+/// indexes the active bank (0..=127).
+fn start_patch(args: &[String], bank: &[Patch]) -> Patch {
     if let Some(file) = flag(args, "--patch") {
         match std::fs::read_to_string(&file) {
             Ok(json) => match serde_json::from_str::<Patch>(&json) {
@@ -96,12 +137,12 @@ fn start_patch(args: &[String]) -> Patch {
         }
     }
     if let Some(n) = flag(args, "--preset").and_then(|v| v.parse::<usize>().ok()) {
-        if let Some(p) = PRESETS.get(n) {
+        if let Some(p) = bank.get(n) {
             return p.clone();
         }
-        eprintln!("synth2-server: preset {n} out of range (0..={})", PRESETS.len() - 1);
+        eprintln!("synth2-server: preset {n} out of range (0..={})", bank.len() - 1);
     }
-    PRESETS[0].clone()
+    bank[0].clone()
 }
 
 // ────────────────────────────────────────────────────────── offline ---
@@ -197,7 +238,9 @@ fn offline_render_note(path: &str, note: u8, velocity: u8, seconds: f32, note_of
 
 /// Run the live synth server: engine + MIDI in + audio out + HTTP API + GUI.
 fn live(args: &[String]) {
-    let patch = start_patch(args);
+    let (bank, bank_src) = load_bank(args);
+    println!("synth2-server: bank: {} instruments ({})", bank.len(), bank_src);
+    let patch = start_patch(args, &bank);
     let host = flag(args, "--host").unwrap_or_else(|| DEFAULT_HOST.into());
     let port = flag(args, "--port")
         .and_then(|v| v.parse::<u16>().ok())
@@ -206,7 +249,7 @@ fn live(args: &[String]) {
         .and_then(|v| v.parse::<u32>().ok())
         .unwrap_or(0); // 0 = default (BUFFER_FRAMES)
 
-    let (running, _failed) = start(patch, buffer);
+    let (running, _failed) = start(patch, buffer, bank);
 
     let state = running.state.clone();
     let router = build_router(state);
@@ -244,15 +287,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn start_patch_defaults_to_first_preset() {
+    fn start_patch_defaults_to_first_bank_instrument() {
         let args: Vec<String> = vec!["synth2-server".into()];
-        assert_eq!(start_patch(&args).name, PRESETS[0].name);
+        let bank = bank::factory_bank();
+        assert_eq!(start_patch(&args, &bank).name, bank[0].name);
     }
 
     #[test]
-    fn start_patch_preset_flag() {
+    fn start_patch_preset_flag_indexes_the_bank() {
         let args: Vec<String> = vec!["synth2-server".into(), "--preset".into(), "2".into()];
-        assert_eq!(start_patch(&args).name, PRESETS[2].name);
+        let bank = bank::factory_bank();
+        assert_eq!(start_patch(&args, &bank).name, bank[2].name);
+    }
+
+    #[test]
+    fn load_bank_falls_back_to_factory_when_dir_missing() {
+        let args: Vec<String> = vec![
+            "synth2-server".into(),
+            "--bank".into(),
+            "/nonexistent/synth2-bank".into(),
+        ];
+        let (bank, src) = load_bank(&args);
+        assert_eq!(bank.len(), 128);
+        assert_eq!(src, "embedded factory bank");
     }
 
     #[test]

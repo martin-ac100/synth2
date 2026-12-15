@@ -81,8 +81,10 @@
 
     <!-- ==================================================== transport ==== -->
     <section class="transport-section" aria-label="Transport">
-      <button id="preset-prev" title="Previous preset">◀ PRESET</button>
-      <button id="preset-next" title="Next preset">PRESET ▶</button>
+      <div class="group-bar" id="group-bar" role="tablist" aria-label="Instrument group"></div>
+      <select id="preset-select" class="preset-select" aria-label="Jump to instrument" title="Jump to instrument"></select>
+      <button id="preset-prev" title="Previous preset in group">◀ PRESET</button>
+      <button id="preset-next" title="Next preset in group">PRESET ▶</button>
       <button id="audition" class="audition-btn" title="Audition note">AUDITION</button>
       <button id="all-notes-off" title="Release all notes">ALL NOTES OFF</button>
       <button id="save" title="Save patch">SAVE</button>
@@ -92,7 +94,7 @@
     <!-- ==================================================== keyboard ===== -->
     <section class="keyboard-section" aria-label="Keyboard">
       <div id="keyboard" class="keyboard" role="group" aria-label="Piano keys"></div>
-      <div class="keyboard-hint" id="keyboard-hint">Play with mouse, touch, or computer keyboard (A–K = 2 octaves, Shift for 2nd octave)</div>
+      <div class="keyboard-hint" id="keyboard-hint">Play with mouse, touch, or computer keyboard (A–K = 2 octaves, Shift for 2nd octave) · [ ] group · , . preset</div>
     </section>
   </main>
 </div>
