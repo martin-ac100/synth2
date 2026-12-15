@@ -24,7 +24,13 @@
       "level4": 29,
       "velocity": 7,
       "ams": 0,
-      "waveform": 1
+      "waveform": 1,
+      "rate_scaling": 0,
+      "kls_breakpoint": 0,
+      "kls_left_depth": 0,
+      "kls_right_depth": 0,
+      "kls_left_curve": 0,
+      "kls_right_curve": 0
     },
     {
       "freq_coarse": 2,
@@ -40,7 +46,13 @@
       "level4": 17,
       "velocity": 5,
       "ams": 0,
-      "waveform": 1
+      "waveform": 1,
+      "rate_scaling": 0,
+      "kls_breakpoint": 0,
+      "kls_left_depth": 0,
+      "kls_right_depth": 0,
+      "kls_left_curve": 0,
+      "kls_right_curve": 0
     },
     {
       "freq_coarse": 1,
@@ -56,7 +68,13 @@
       "level4": 13,
       "velocity": 0,
       "ams": 0,
-      "waveform": 1
+      "waveform": 1,
+      "rate_scaling": 0,
+      "kls_breakpoint": 0,
+      "kls_left_depth": 0,
+      "kls_right_depth": 0,
+      "kls_left_curve": 0,
+      "kls_right_curve": 0
     },
     {
       "freq_coarse": 4,
@@ -72,7 +90,13 @@
       "level4": 11,
       "velocity": 0,
       "ams": 0,
-      "waveform": 1
+      "waveform": 1,
+      "rate_scaling": 0,
+      "kls_breakpoint": 0,
+      "kls_left_depth": 0,
+      "kls_right_depth": 0,
+      "kls_left_curve": 0,
+      "kls_right_curve": 0
     },
     {
       "freq_coarse": 2,
@@ -88,7 +112,13 @@
       "level4": 9,
       "velocity": 0,
       "ams": 0,
-      "waveform": 1
+      "waveform": 1,
+      "rate_scaling": 0,
+      "kls_breakpoint": 0,
+      "kls_left_depth": 0,
+      "kls_right_depth": 0,
+      "kls_left_curve": 0,
+      "kls_right_curve": 0
     },
     {
       "freq_coarse": 3,
@@ -104,7 +134,13 @@
       "level4": 7,
       "velocity": 0,
       "ams": 0,
-      "waveform": 1
+      "waveform": 1,
+      "rate_scaling": 0,
+      "kls_breakpoint": 0,
+      "kls_left_depth": 0,
+      "kls_right_depth": 0,
+      "kls_left_curve": 0,
+      "kls_right_curve": 0
     }
   ]
 }

@@ -1,13 +1,13 @@
 {
-  "name": "TREMOLO ORGAN",
+  "name": "TREMOLO_ORGAN",
   "group": "organ",
-  "algorithm": 23,
-  "feedback": 0,
+  "algorithm": 30,
+  "feedback": 4,
   "lfo_speed": 45,
   "lfo_delay": 0,
   "lfo_amd": 20,
   "lfo_pmd": 0,
-  "lfo_wave": 3,
+  "lfo_wave": 4,
   "volume": 68,
   "operators": [
     {
@@ -24,7 +24,13 @@
       "level4": 0,
       "velocity": 3,
       "ams": 0,
-      "waveform": 1
+      "waveform": 1,
+      "rate_scaling": 0,
+      "kls_breakpoint": 0,
+      "kls_left_depth": 0,
+      "kls_right_depth": 0,
+      "kls_left_curve": 0,
+      "kls_right_curve": 0
     },
     {
       "freq_coarse": 1,
@@ -40,7 +46,13 @@
       "level4": 0,
       "velocity": 3,
       "ams": 0,
-      "waveform": 1
+      "waveform": 1,
+      "rate_scaling": 0,
+      "kls_breakpoint": 0,
+      "kls_left_depth": 0,
+      "kls_right_depth": 0,
+      "kls_left_curve": 0,
+      "kls_right_curve": 0
     },
     {
       "freq_coarse": 2,
@@ -56,7 +68,13 @@
       "level4": 0,
       "velocity": 3,
       "ams": 2,
-      "waveform": 1
+      "waveform": 1,
+      "rate_scaling": 0,
+      "kls_breakpoint": 0,
+      "kls_left_depth": 0,
+      "kls_right_depth": 0,
+      "kls_left_curve": 0,
+      "kls_right_curve": 0
     },
     {
       "freq_coarse": 3,
@@ -72,7 +90,13 @@
       "level4": 0,
       "velocity": 3,
       "ams": 2,
-      "waveform": 1
+      "waveform": 1,
+      "rate_scaling": 0,
+      "kls_breakpoint": 0,
+      "kls_left_depth": 0,
+      "kls_right_depth": 0,
+      "kls_left_curve": 0,
+      "kls_right_curve": 0
     },
     {
       "freq_coarse": 4,
@@ -88,23 +112,35 @@
       "level4": 0,
       "velocity": 3,
       "ams": 2,
-      "waveform": 1
+      "waveform": 1,
+      "rate_scaling": 0,
+      "kls_breakpoint": 0,
+      "kls_left_depth": 0,
+      "kls_right_depth": 0,
+      "kls_left_curve": 0,
+      "kls_right_curve": 0
     },
     {
-      "freq_coarse": 1,
+      "freq_coarse": 7,
       "freq_fine": 0,
       "detune": 0,
-      "rate1": 50,
-      "rate2": 40,
-      "rate3": 30,
-      "rate4": 40,
-      "level1": 0,
+      "rate1": 93,
+      "rate2": 62,
+      "rate3": 20,
+      "rate4": 48,
+      "level1": 58,
       "level2": 0,
       "level3": 0,
       "level4": 0,
       "velocity": 0,
       "ams": 0,
-      "waveform": 1
+      "waveform": 1,
+      "rate_scaling": 0,
+      "kls_breakpoint": 0,
+      "kls_left_depth": 0,
+      "kls_right_depth": 0,
+      "kls_left_curve": 0,
+      "kls_right_curve": 0
     }
   ]
 }
