@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use midir::MidiOutput;
-use synth2::dx7::patch::Patch;
+use synth2::dx7::patch::{Patch, PRESETS};
 use synth2::engine::Engine;
 use synth2::midi::{MidiStatus, create_virtual_port};
 
@@ -15,9 +15,10 @@ use synth2::midi::{MidiStatus, create_virtual_port};
 fn virtual_port_roundtrip() {
     let engine = Arc::new(Mutex::new(Engine::new(Patch::default())));
     let status = Arc::new(Mutex::new(MidiStatus::default()));
+    let preset = Arc::new(Mutex::new(None));
     let port_name = format!("synth2-test-{}", std::process::id());
 
-    let conn = match create_virtual_port(engine.clone(), status.clone(), &port_name) {
+    let conn = match create_virtual_port(engine.clone(), status.clone(), preset.clone(), &port_name) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("skipping virtual-port test: {e}");
@@ -68,6 +69,18 @@ fn virtual_port_roundtrip() {
         assert!(Instant::now() < deadline, "timed out waiting for note-off");
         std::thread::sleep(Duration::from_millis(20));
     }
+
+    // Program change: 0xC0 <program>. An in-range program must mirror into
+    // the shared preset slot (keeps the GUI/TUI selector in sync).
+    let program = 0u8;
+    assert!((program as usize) < PRESETS.len(), "test premise: no presets");
+    tx.send(&[0xC0, program]).expect("send program change");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while preset.lock().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "timed out waiting for program change");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(*preset.lock().unwrap(), Some(program as usize));
 
     drop(tx);
     drop(conn);

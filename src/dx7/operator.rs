@@ -431,7 +431,11 @@ pub fn lfo_sample(wave: u8, phase: f32) -> f32 {
         }
         4 => (p * 2.0 * std::f32::consts::PI).sin(), // sine
         _ => {
-            // sample & hold: deterministic pseudo-random value per cycle
+            // sample & hold: deterministic pseudo-random value per cycle.
+            // NOTE: this pure form only works for phase >= 1.0 inputs; the
+            // engine drives wave 5 through [`LfoState::process`], which
+            // latches a stateful value on every phase wrap (the phase is
+            // kept in [0, 1), so this branch would otherwise be constant).
             let cycle = phase.floor() as i64;
             let h = (cycle.wrapping_mul(1103515245).wrapping_add(12345) >> 16) & 0xFFF;
             (h as f32) / 2047.5 - 1.0
@@ -440,10 +444,29 @@ pub fn lfo_sample(wave: u8, phase: f32) -> f32 {
 }
 
 /// Per-voice LFO state.
-#[derive(Clone, Debug, Default)]
+///
+/// Wave 5 (sample & hold) is stateful: the phase wraps into [0, 1), so a
+/// pure function of the phase can never see cycle boundaries. The held value
+/// and its generator state therefore live here and refresh on every wrap.
+#[derive(Clone, Debug)]
 pub struct LfoState {
     pub phase: f32,
     pub time: f32,
+    /// Sample & hold value (wave 5), refreshed on every LFO cycle wrap.
+    sh_value: f32,
+    /// LCG state for the sample & hold generator.
+    rng: u32,
+}
+
+impl Default for LfoState {
+    fn default() -> Self {
+        Self {
+            phase: 0.0,
+            time: 0.0,
+            sh_value: 0.0,
+            rng: 0x1234_5678,
+        }
+    }
 }
 
 impl LfoState {
@@ -458,12 +481,21 @@ impl LfoState {
         if self.phase >= 1.0 {
             // Keep phase bounded: unbounded f32 accumulation loses precision.
             self.phase %= 1.0;
+            // Sample & hold: latch a new pseudo-random value per cycle.
+            // (Max LFO rate is ~10 Hz and blocks are <= 64 samples, so one
+            // wrap per call is the worst case; `%=` keeps the phase in range.)
+            self.rng = self.rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            self.sh_value = (self.rng >> 8) as f32 / 8_388_607.5 - 1.0;
         }
         self.time += dt;
         if self.time < lfo_delay_to_sec(delay) {
             return 0.0;
         }
-        lfo_sample(wave, self.phase)
+        if wave.min(5) == 5 {
+            self.sh_value
+        } else {
+            lfo_sample(wave, self.phase)
+        }
     }
 }
 
@@ -665,6 +697,62 @@ mod tests {
             for i in 0..64 {
                 let v = lfo_sample(wave, i as f32 / 64.0);
                 assert!(v >= -1.001 && v <= 1.001, "wave {wave} sample {i} = {v}");
+            }
+        }
+    }
+
+    #[test]
+    fn lfo_sample_and_hold_steps_per_cycle() {
+        // Wave 5 must latch a NEW pseudo-random value on every cycle wrap,
+        // not sit at a constant DC value (the phase is kept in [0, 1), so a
+        // pure function of the phase can never advance on its own).
+        let mut lfo = LfoState::new();
+        let dt = 1.0 / 44100.0;
+        let mut per_cycle: Vec<f32> = Vec::new();
+        for _ in 0..44100 * 6 {
+            let before = lfo.phase;
+            let v = lfo.process(dt, 99, 0, 5);
+            assert!((-1.0..=1.0).contains(&v), "S&H out of range: {v}");
+            if lfo.phase < before {
+                per_cycle.push(v); // one value per completed cycle
+            }
+        }
+        assert!(per_cycle.len() >= 20, "expected >= 20 cycles, got {}", per_cycle.len());
+        let distinct = {
+            let mut s: Vec<f32> = per_cycle.clone();
+            s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            s.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+            s.len()
+        };
+        assert!(distinct >= 8, "S&H stuck at DC: only {distinct} distinct values");
+    }
+
+    #[test]
+    fn attack_jump_never_overshoots_target() {
+        // Quiet operator: the segment-0 target sits BELOW the 1716<<16
+        // attack floor. The jump must clamp to the target within the same
+        // call — never emit a level above it (no transient spike).
+        let mut env = DexedEnvelope::new();
+        // level1 = 5 (very quiet) → target < 1716<<16.
+        env.init([20, 30, 40, 50], [5, 5, 5, 50], 4064, 0, 44100.0);
+        let seg0_target = env.targetlevel;
+        assert!(seg0_target < 1716 << 16, "test premise: quiet target above the floor");
+        let v = env.getsample();
+        assert!(v <= seg0_target, "attack jump overshot: {v} > {seg0_target}");
+        assert_eq!(v, seg0_target);
+        assert_eq!(env.ix, 1, "segment 0 completes in one block");
+
+        // Loud operator: the jump lifts to the floor, then the exponential
+        // curve ramps toward the (higher) target — never above it.
+        let mut env2 = DexedEnvelope::new();
+        env2.init([20, 30, 40, 50], [89, 60, 40, 50], 4064, 0, 44100.0);
+        let loud_target = env2.targetlevel;
+        assert!(loud_target > 1716 << 16, "test premise: loud target above the floor");
+        for _ in 0..4096 {
+            let v = env2.getsample();
+            assert!(v <= loud_target, "attack overshot target: {v} > {loud_target}");
+            if env2.ix >= 1 {
+                break;
             }
         }
     }

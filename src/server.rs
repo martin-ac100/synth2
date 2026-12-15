@@ -41,7 +41,9 @@ pub struct AppState {
     /// Directory where user-saved patches live.
     pub patches_dir: PathBuf,
     /// Preset index of the currently loaded patch (by name), if any.
-    pub preset_index: Mutex<Option<usize>>,
+    /// Shared with the MIDI handlers so hardware ProgramChanges keep the
+    /// GUI/TUI selector in sync.
+    pub preset_index: Arc<Mutex<Option<usize>>>,
     /// Audition generation counter: supersedes stale audition timers.
     pub audition_gen: AtomicU64,
     /// Audio-stream diagnostics: periods silenced by engine-lock contention
@@ -51,13 +53,18 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(engine: Arc<Mutex<Engine>>, midi: Arc<Mutex<MidiStatus>>, device: String) -> Self {
+    pub fn new(
+        engine: Arc<Mutex<Engine>>,
+        midi: Arc<Mutex<MidiStatus>>,
+        device: String,
+        preset_index: Arc<Mutex<Option<usize>>>,
+    ) -> Self {
         Self {
             engine,
             midi,
             device,
             patches_dir: PathBuf::from("patches"),
-            preset_index: Mutex::new(None),
+            preset_index,
             audition_gen: AtomicU64::new(0),
             audio_contentions: None,
             audio_xruns: None,
@@ -493,6 +500,9 @@ pub fn start(
 ) -> (RunningServer, Vec<String>) {
     let engine = Arc::new(Mutex::new(Engine::new(patch)));
     let midi_status = Arc::new(Mutex::new(MidiStatus::default()));
+    // Shared preset slot: written by the MIDI handlers on ProgramChange,
+    // owned by AppState for the GUI/TUI selector.
+    let preset_index = Arc::new(Mutex::new(None));
 
     let audio = match crate::audio::start(engine.clone(), buffer_frames) {
         Ok(a) => {
@@ -515,13 +525,22 @@ pub fn start(
         .map(|a| format!("{} @ {}Hz", a.device_name, a.sample_rate))
         .unwrap_or_else(|| "no audio".into());
 
-    let (mut conns, failed) = connect_hardware(engine.clone(), midi_status.clone());
+    let (mut conns, failed) = connect_hardware(
+        engine.clone(),
+        midi_status.clone(),
+        preset_index.clone(),
+    );
     for f in &failed {
         eprintln!("synth2-server: midi: {f}");
     }
     if conns.is_empty() {
         #[cfg(unix)]
-        match create_virtual_port(engine.clone(), midi_status.clone(), "synth2") {
+        match create_virtual_port(
+            engine.clone(),
+            midi_status.clone(),
+            preset_index.clone(),
+            "synth2",
+        ) {
             Ok(c) => {
                 conns.push(c);
                 println!("synth2-server: no MIDI inputs found — created virtual port 'synth2'");
@@ -534,7 +553,7 @@ pub fn start(
         println!("synth2-server: midi: {} input port(s)", conns.len());
     }
 
-    let mut state = AppState::new(engine, midi_status, device);
+    let mut state = AppState::new(engine, midi_status, device, preset_index);
     if let Some(a) = audio.as_ref() {
         state.audio_contentions = Some(a.contentions.clone());
         state.audio_xruns = Some(a.xruns.clone());

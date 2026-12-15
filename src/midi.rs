@@ -199,6 +199,10 @@ pub struct MidiHandler {
     parser: Parser,
     engine: Arc<Mutex<Engine>>,
     status: Arc<Mutex<MidiStatus>>,
+    /// Preset slot shared with the server: a ProgramChange that loads a
+    /// built-in preset records its index here, so the GUI/TUI preset
+    /// selector stays in sync with hardware controllers.
+    preset: Arc<Mutex<Option<usize>>>,
 }
 
 impl MidiHandler {
@@ -210,6 +214,16 @@ impl MidiHandler {
         for ev in evs {
             if let Ok(mut engine) = self.engine.lock() {
                 apply_event(&mut engine, ev.clone());
+            }
+            if let MidiEvent::ProgramChange { program } = &ev {
+                // Mirror the engine-side patch load into the shared preset
+                // slot (out-of-range programs change nothing, so the slot
+                // keeps its previous value).
+                if (*program as usize) < PRESETS.len() {
+                    if let Ok(mut p) = self.preset.lock() {
+                        *p = Some(*program as usize);
+                    }
+                }
             }
             if let Ok(mut st) = self.status.lock() {
                 st.events += 1;
@@ -245,10 +259,12 @@ pub fn note_name(note: u8) -> String {
 
 /// Connect to every hardware MIDI input port. Returns one connection per
 /// port (kept alive by the caller). Ports that fail to connect are skipped
-/// and reported in `failed`.
+/// and reported in `failed`. `preset` is the shared preset slot the handlers
+/// record ProgramChange loads into.
 pub fn connect_hardware(
     engine: Arc<Mutex<Engine>>,
     status: Arc<Mutex<MidiStatus>>,
+    preset: Arc<Mutex<Option<usize>>>,
 ) -> (Vec<MidiInputConnection<MidiHandler>>, Vec<String>) {
     let mut connections = Vec::new();
     let mut failed = Vec::new();
@@ -266,6 +282,7 @@ pub fn connect_hardware(
                 parser: Parser::new(),
                 engine: engine.clone(),
                 status: status.clone(),
+                preset: preset.clone(),
             }) {
                 Ok(conn) => {
                     if let Ok(mut st) = status.lock() {
@@ -288,6 +305,7 @@ pub fn connect_hardware(
 pub fn create_virtual_port(
     engine: Arc<Mutex<Engine>>,
     status: Arc<Mutex<MidiStatus>>,
+    preset: Arc<Mutex<Option<usize>>>,
     port_name: &str,
 ) -> Result<MidiInputConnection<MidiHandler>, String> {
     let input = MidiInput::new("synth2-virtual").map_err(|e| e.to_string())?;
@@ -301,6 +319,7 @@ pub fn create_virtual_port(
                 parser: Parser::new(),
                 engine: engine.clone(),
                 status: status.clone(),
+                preset: preset.clone(),
             },
         )
         .map_err(|e| e.to_string())?;

@@ -212,6 +212,13 @@ fn build_stream(
                     if channels >= 2 {
                         data[f * channels] = scratch[f * 2];
                         data[f * channels + 1] = scratch[f * 2 + 1];
+                        // Surround layouts beyond stereo: silence the extra
+                        // channels — cpal output buffers are not guaranteed
+                        // to be zeroed between callbacks, so unwritten
+                        // channels would emit stale memory noise.
+                        for ch in 2..channels {
+                            data[f * channels + ch] = 0.0;
+                        }
                     } else {
                         data[f * channels] = 0.5 * (scratch[f * 2] + scratch[f * 2 + 1]);
                     }

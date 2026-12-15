@@ -97,6 +97,9 @@ impl Voice {
         self.carrier_count = self.algorithm.carrier_count();
         self.fb_buf = [0.0, 0.0];
         self.prev_gain = [0.0; 6];
+        // AMD factors are per-note state: a recycled voice must not ramp
+        // from the previous note's final AMD gain over its first block.
+        self.prev_amp_mod = [1.0; 6];
         self.started_at = tick;
         self.active = true;
         self.key_held = true;
@@ -199,8 +202,17 @@ impl Voice {
         let mut dgains = [0.0f32; 6];
         let mut new_prev = [0.0f32; 6];
         for i in 0..6 {
-            let level = self.envs[i].getsample();
-            let gain = level_gain(level);
+            // Release finished (ix == 4): the envelope parks at the release
+            // target, which is NOT zero for presets with level4 > 0 (e.g.
+            // POLY PAD leaves ≈ -48 dB). Recycling the voice at that level
+            // would step straight to silence (a click), so fade to zero over
+            // this block instead; Engine::render recycles once prev_gain
+            // has faded out.
+            let gain = if self.envs[i].ix >= 4 {
+                0.0
+            } else {
+                level_gain(self.envs[i].getsample())
+            };
             dgains[i] = (gain - self.prev_gain[i]) / n as f32;
             op_gains[i] = self.prev_gain[i];
             new_prev[i] = gain;
@@ -212,18 +224,19 @@ impl Voice {
         let pmd_cents = lfo_pmd_to_cents(patch.lfo_pmd) * lfo_val;
 
         // Per-operator AMD targets (LFO amplitude modulation, documented
-        // linearized approximation — see operator.rs). Stepping the factor
-        // once per 64-sample block produces zipper noise at fast LFO speeds,
-        // so interpolate it per sample below.
+        // linearized approximation — see operator.rs). AMD attenuates only:
+        // the factor scales the operator's gain DOWN from unity (the DX7's
+        // LFO amplitude modulation never boosts above 1.0). LFO trough
+        // (lfo_val = -1) gives full depth; the peak gives unity. Stepping
+        // the factor once per 64-sample block produces zipper noise at fast
+        // LFO speeds, so interpolate it per sample below.
         let mut amp_mod = [0.0f32; 6];
         let mut damp_mod = [0.0f32; 6];
         for (i, op) in patch.operators.iter().enumerate() {
             let target = if op.ams > 0 {
-                1.0
-                    + (patch.lfo_amd.min(99) as f32 / 99.0)
-                        * (op.ams.min(3) as f32 / 3.0)
-                        * lfo_val
-                        * 0.5
+                let depth = (patch.lfo_amd.min(99) as f32 / 99.0)
+                    * (op.ams.min(3) as f32 / 3.0);
+                (1.0 - depth * 0.5 * (1.0 - lfo_val)).max(0.0)
             } else {
                 1.0
             };
@@ -393,31 +406,50 @@ impl Engine {
     /// Note-on: allocate a voice (stealing the oldest if all are busy).
     pub fn note_on(&mut self, note: u8, velocity: u8) {
         let patch = self.shared_patch.lock().unwrap().clone();
-        // Prefer a free voice.
-        // Prefer a free voice; then retrigger a releasing voice on the same
-        // note (restrike); then steal the oldest releasing voice; only
-        // finally steal the oldest voice overall.
-        let idx = match self.voices.iter().position(|v| !v.active) {
-            Some(i) => i,
-            None => self
-                .voices
-                .iter()
-                .position(|v| v.active && !v.key_held && v.note == note)
-                .unwrap_or_else(|| {
-                    self.voices
-                        .iter()
-                        .position(|v| v.active && !v.key_held)
-                        .unwrap_or_else(|| {
-                            let mut oldest = 0;
-                            for (i, v) in self.voices.iter().enumerate() {
-                                if v.started_at < self.voices[oldest].started_at {
-                                    oldest = i;
-                                }
-                            }
-                            oldest
-                        })
-                }),
-        };
+        // Allocation order: a free voice; then retrigger the OLDEST voice
+        // already released on this note (restrike — includes pedal-sustained
+        // voices, since the key is being pressed again); then steal the OLDEST
+        // released voice that the sustain pedal is NOT holding (cutting
+        // sustained chords short is a last resort); then any released voice;
+        // finally the oldest voice overall. Stealing by age (not slot index)
+        // keeps long release tails from lingering in high slots while slot 0
+        // is recycled over and over.
+        let idx = self
+            .voices
+            .iter()
+            .position(|v| !v.active)
+            .or_else(|| {
+                self.voices
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, v)| v.active && !v.key_held && v.note == note)
+                    .min_by_key(|(_, v)| v.started_at)
+                    .map(|(i, _)| i)
+            })
+            .or_else(|| {
+                self.voices
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, v)| v.active && !v.key_held && !v.sustained)
+                    .min_by_key(|(_, v)| v.started_at)
+                    .map(|(i, _)| i)
+            })
+            .or_else(|| {
+                self.voices
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, v)| v.active && !v.key_held)
+                    .min_by_key(|(_, v)| v.started_at)
+                    .map(|(i, _)| i)
+            })
+            .unwrap_or_else(|| {
+                self.voices
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, v)| v.started_at)
+                    .map(|(i, _)| i)
+                    .unwrap_or(0)
+            });
         self.tick += 1;
         let bend = self.current_bend();
         let v = &mut self.voices[idx];
@@ -537,7 +569,19 @@ impl Engine {
                     continue;
                 }
                 v.render_block(&mut scratch[..n], &self.wave_tables, sample_rate);
-                if !v.carrier_active() {
+                // Recycle the voice only after its release tail has faded:
+                // ix == 4 parks the envelopes at the release target (non-zero
+                // for presets with level4 > 0), which render_block fades to
+                // zero over one block; prev_gain reaching ~0 means the fade
+                // is complete and deactivating cannot click.
+                if !v.carrier_active()
+                    && v
+                        .algorithm
+                        .carriers
+                        .iter()
+                        .enumerate()
+                        .all(|(i, &c)| !c || v.prev_gain[i].abs() < 1e-7)
+                {
                     v.active = false;
                 }
                 // Subtle stereo spread: alternate voices slightly left/right
@@ -648,6 +692,81 @@ mod tests {
             e.note_on(60 + n, 100);
         }
         assert_eq!(e.active_voices(), POLYPHONY);
+    }
+
+    #[test]
+    fn steal_prefers_releasing_over_pedal_sustained() {
+        let mut e = Engine::new(audible_patch());
+        // Fill every slot with a held note.
+        for n in 0..POLYPHONY as u8 {
+            e.note_on(48 + n, 100);
+        }
+        // Release the upper half normally (plain releasing voices)…
+        for n in 8..POLYPHONY as u8 {
+            e.note_off(48 + n);
+        }
+        // …then latch the pedal and release the lower half: those voices
+        // are key-released but pedal-sustained.
+        e.set_sustain(true);
+        for n in 0..8u8 {
+            e.note_off(48 + n);
+        }
+        assert!(e.voices[0].sustained && !e.voices[0].key_held);
+        assert!(!e.voices[8].sustained && !e.voices[8].key_held);
+        // A new note must steal a plain releasing voice — never a member
+        // of the pedal-sustained chord (slot 0 here).
+        e.note_on(72, 100);
+        assert!(e.voices[0].active && e.voices[0].note == 48 && e.voices[0].sustained);
+        // The stolen slot is the oldest plain-releasing voice (slot 8).
+        assert_eq!(e.voices[8].note, 72);
+    }
+
+    #[test]
+    fn stealing_prefers_oldest_releasing_voice_over_lowest_slot() {
+        let mut e = Engine::new(audible_patch());
+        for n in 0..POLYPHONY as u8 {
+            e.note_on(48 + n, 100);
+        }
+        for n in 8..POLYPHONY as u8 {
+            e.note_off(48 + n);
+        }
+        // Make the LOW slot the newest and the high slot the oldest release:
+        // stealing by age must pick slot 9, not the lowest index (slot 8).
+        e.voices[8].started_at = 100;
+        e.voices[9].started_at = 1;
+        e.note_on(72, 100);
+        assert_eq!(e.voices[9].note, 72, "stole the wrong voice by age");
+        assert_eq!(e.voices[8].note, 56, "newer release was stolen instead");
+    }
+
+    #[test]
+    fn release_tail_fades_to_silence_before_recycling() {
+        // Non-zero release target (POLY PAD leaves level4 = 27 → a ≈ -48 dB
+        // residual): the voice must fade that residual to silence over one
+        // block before being recycled — never step straight to zero.
+        let mut p = audible_patch();
+        p.operators[0].level4 = 27;
+        let mut e = Engine::new(p);
+        let rate = 44100.0;
+        e.note_on(60, 100);
+        let mut buf = vec![0.0f32; 64 * 2];
+        e.render(&mut buf, rate); // attack settles
+        e.note_off(60);
+        // Track the last sample of the last chunk that still carries audio.
+        let mut last_audible = 1.0f32;
+        for _ in 0..(rate as usize) / 64 {
+            e.render(&mut buf, rate);
+            if buf.iter().any(|&s| s.abs() > 1e-9) {
+                last_audible = buf[buf.len() - 1].abs();
+            }
+        }
+        assert_eq!(e.active_voices(), 0, "voice not recycled after release");
+        // The fade lands at silence: the last audible sample is ~0, not the
+        // -48 dB residual (which would be a step click on recycling).
+        assert!(
+            last_audible < 1e-6,
+            "release ended with a step: last sample {last_audible}"
+        );
     }
 
     #[test]

@@ -60,43 +60,22 @@ fn panel(title: &str) -> Block<'_> {
 }
 
 /// Display name of a waveform index (0..=32).
+///
+/// Waveform 0 is blank and 1 is the pure sine; 2..=32 are sine variants
+/// with deterministic harmonic colouring (see `build_waveform` in
+/// dx7/operator.rs). The names stay honest about that instead of claiming
+/// saw/square/triangle shapes the tables do not contain.
 pub fn waveform_name_of(w: u8) -> &'static str {
-    match w {
-        0 => "saw↓",
-        1 => "sine",
-        2 => "saw↑",
-        3 => "sqr",
-        4 => "saw",
-        5 => "tri",
-        6 => "tri↓",
-        7 => "sq↓",
-        8 => "tri up",
-        9 => "sine²",
-        10 => "sine³",
-        11 => "sine⁴",
-        12 => "sine⁵",
-        13 => "sine⁶",
-        14 => "sine⁷",
-        15 => "sine⁸",
-        16 => "sine⁹",
-        17 => "sine¹⁰",
-        18 => "sine¹¹",
-        19 => "sine¹²",
-        20 => "sine¹³",
-        21 => "sine¹⁴",
-        22 => "sine¹⁵",
-        23 => "sine¹⁶",
-        24 => "sine¹⁷",
-        25 => "sine¹⁸",
-        26 => "sine¹⁹",
-        27 => "sine²⁰",
-        28 => "sine²¹",
-        29 => "sine²²",
-        30 => "sine²³",
-        31 => "sine²⁴",
-        32 => "sine²⁵",
-        _ => "?",
-    }
+    const NAMES: [&str; 33] = [
+        "blank", "sine",
+        "sine+2", "sine+3", "sine+4", "sine+5", "sine+6", "sine+7",
+        "sine+8", "sine+9", "sine+10", "sine+11", "sine+12", "sine+13",
+        "sine+14", "sine+15", "sine+16", "sine+17", "sine+18", "sine+19",
+        "sine+20", "sine+21", "sine+22", "sine+23", "sine+24", "sine+25",
+        "sine+26", "sine+27", "sine+28", "sine+29", "sine+30", "sine+31",
+        "sine+32",
+    ];
+    NAMES[w.min(32) as usize]
 }
 
 /// Display name for the operator envelope tail — small 4-segment sparkline.
@@ -1129,6 +1108,18 @@ mod tests {
         let mut app = offline_app();
         app.handle_key(KeyCode::Char('q'), KeyModifiers::NONE);
         assert!(app.quit);
+    }
+
+    #[test]
+    fn waveform_names_cover_every_index() {
+        // Every waveform index 0..=32 must have a distinct, non-empty name
+        // (the TUI shows these; a "?" or duplicate would hide a bug).
+        let mut seen = std::collections::HashSet::new();
+        for w in 0..=32u8 {
+            let name = waveform_name_of(w);
+            assert!(!name.is_empty() && name != "?", "wave {w} has no name");
+            assert!(seen.insert(name), "wave {w} name '{name}' collides");
+        }
     }
 
     #[test]
