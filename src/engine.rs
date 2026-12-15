@@ -5,8 +5,8 @@
 //! walks the algorithm in topological order in 64-sample blocks (the DX7's
 //! own cadence): once per block the 4-stage envelopes advance and per-op
 //! gains are computed, then gains are linearly interpolated across the block.
-//! Carriers are summed and scaled (dexed: sum / 2^25), then the master volume
-//! taper is applied.
+//! Carriers are summed and scaled (`0.35 / sqrt(carrier_count)` per-voice
+//! normalization for headroom), then the master volume taper is applied.
 
 use std::sync::{Arc, Mutex};
 
@@ -187,7 +187,8 @@ impl Voice {
     }
 
     /// Render `n` samples into `out` (a block of at most 64 frames).
-    fn render_block(&mut self, out: &mut [f32], wt: &WaveTables, sample_rate: f32) {
+    /// `mod_wheel` is the engine's current CC 1 position (0.0..=1.0).
+    fn render_block(&mut self, out: &mut [f32], wt: &WaveTables, sample_rate: f32, mod_wheel: f32) {
         let n = out.len().min(BLOCK_SAMPLES);
         if n == 0 {
             return;
@@ -221,7 +222,9 @@ impl Voice {
 
         // --- LFO: once per block (DX7 cadence) ---
         let lfo_val = self.lfo.process(n as f32 * dt, patch.lfo_speed, patch.lfo_delay, patch.lfo_wave);
-        let pmd_cents = lfo_pmd_to_cents(patch.lfo_pmd) * lfo_val;
+        // Mod wheel adds up to +50 cents of LFO pitch depth (vibrato) on top
+        // of the patch's own PMD — expressive even when lfo_pmd == 0.
+        let pmd_cents = (lfo_pmd_to_cents(patch.lfo_pmd) + mod_wheel * 50.0) * lfo_val;
 
         // Per-operator AMD targets (LFO amplitude modulation, documented
         // linearized approximation — see operator.rs). AMD attenuates only:
@@ -232,10 +235,13 @@ impl Voice {
         // LFO speeds, so interpolate it per sample below.
         let mut amp_mod = [0.0f32; 6];
         let mut damp_mod = [0.0f32; 6];
+        // Mod wheel boosts AMD depth by up to +0.5 (clamped to 1.0), but
+        // only for operators that opted into AMS — the wheel never forces
+        // tremolo onto patches without it.
+        let amd_base = (patch.lfo_amd.min(99) as f32 / 99.0 + mod_wheel * 0.5).min(1.0);
         for (i, op) in patch.operators.iter().enumerate() {
             let target = if op.ams > 0 {
-                let depth = (patch.lfo_amd.min(99) as f32 / 99.0)
-                    * (op.ams.min(3) as f32 / 3.0);
+                let depth = amd_base * (op.ams.min(3) as f32 / 3.0);
                 (1.0 - depth * 0.5 * (1.0 - lfo_val)).max(0.0)
             } else {
                 1.0
@@ -344,6 +350,12 @@ pub struct Engine {
     dc: [[f32; 2]; 2],
     /// Sustain pedal (MIDI CC 64) currently down.
     sustain: bool,
+    /// Mod wheel (MIDI CC 1), normalized 0.0..=1.0. Performance modulation
+    /// on top of the patch: adds LFO pitch depth (vibrato) and, for
+    /// operators that opted into AMS, extra amplitude depth (tremolo).
+    /// Not reset by panic/all-notes-off: the wheel is a continuous
+    /// controller, and its physical position persists like on hardware.
+    mod_wheel: f32,
 }
 
 /// Stereo voice-spread offset (±15%), applied alternately per voice slot so
@@ -374,6 +386,7 @@ impl Engine {
             scratch: Vec::new(),
             dc: [[0.0; 2]; 2],
             sustain: false,
+            mod_wheel: 0.0,
         }
     }
 
@@ -502,7 +515,15 @@ impl Engine {
         self.sustain
     }
 
-    /// Global pitch bend (semitones; full 14-bit deflection = ±12 here).
+    /// Mod wheel (CC 1), normalized 0.0..=1.0. Adds up to +50 cents of LFO
+    /// pitch depth and +0.5 of AMD depth (on AMS-enabled operators only),
+    /// on top of the patch's own LFO settings.
+    pub fn set_mod_wheel(&mut self, value: f32) {
+        self.mod_wheel = value.clamp(0.0, 1.0);
+    }
+
+    /// Global pitch bend (semitones). MIDI full-scale deflection maps to
+    /// ±BEND_RANGE_SEMITONES (±2); the setter itself accepts any range.
     pub fn set_bend(&mut self, semitones: f32) {
         for v in self.voices.iter_mut() {
             v.bend = semitones;
@@ -568,7 +589,7 @@ impl Engine {
                 if !v.active {
                     continue;
                 }
-                v.render_block(&mut scratch[..n], &self.wave_tables, sample_rate);
+                v.render_block(&mut scratch[..n], &self.wave_tables, sample_rate, self.mod_wheel);
                 // Recycle the voice only after its release tail has faded:
                 // ix == 4 parks the envelopes at the release target (non-zero
                 // for presets with level4 > 0), which render_block fades to
@@ -811,6 +832,52 @@ mod tests {
         e.note_on(61, 100);
         e.note_off(61);
         assert!(e.voices.iter().any(|v| v.envs.iter().any(|o| o.in_release())));
+    }
+
+    #[test]
+    fn mod_wheel_clamps_to_unit_range() {
+        let mut e = Engine::new(Patch::default());
+        e.set_mod_wheel(-1.0);
+        assert_eq!(e.mod_wheel, 0.0);
+        e.set_mod_wheel(2.0);
+        assert_eq!(e.mod_wheel, 1.0);
+        // Panic does NOT reset the wheel: it is a continuous controller and
+        // its physical position persists (like hardware).
+        e.set_mod_wheel(0.5);
+        e.all_notes_off();
+        assert_eq!(e.mod_wheel, 0.5);
+    }
+
+    #[test]
+    fn mod_wheel_adds_vibrato_on_top_of_patch() {
+        // The wheel must be audible even on a patch with lfo_pmd == 0:
+        // it adds up to +50 cents of LFO pitch depth.
+        let mut p = audible_patch();
+        p.lfo_speed = 99; // ~10 Hz LFO
+        p.lfo_delay = 0;
+        let rate = 44100.0;
+
+        let mut e_off = Engine::new(p.clone());
+        e_off.note_on(60, 100);
+        let mut buf_off = vec![0.0f32; 4410 * 2];
+        e_off.render(&mut buf_off, rate);
+
+        let mut e_on = Engine::new(p.clone());
+        e_on.set_mod_wheel(1.0);
+        e_on.note_on(60, 100);
+        let mut buf_on = vec![0.0f32; 4410 * 2];
+        e_on.render(&mut buf_on, rate);
+
+        assert_ne!(buf_off, buf_on, "mod wheel had no effect on the render");
+        // Both stay in range: the AMD path clamps its base at 1.0.
+        assert!(buf_on.iter().all(|s| s.abs() <= 1.5));
+        // Wheel = 0 is byte-identical to the un-touched engine (no drift).
+        let mut e_zero = Engine::new(p);
+        e_zero.set_mod_wheel(0.0);
+        e_zero.note_on(60, 100);
+        let mut buf_zero = vec![0.0f32; 4410 * 2];
+        e_zero.render(&mut buf_zero, rate);
+        assert_eq!(buf_off, buf_zero);
     }
 
     #[test]

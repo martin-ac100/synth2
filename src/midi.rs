@@ -28,6 +28,8 @@ pub enum MidiEvent {
     NoteOff { note: u8 },
     /// Pitch bend; `semitones` is signed, range ±BEND_RANGE_SEMITONES.
     Bend { semitones: f32 },
+    /// Mod wheel (CC 1), normalized to 0.0..=1.0.
+    ModWheel(f32),
     /// All notes off (CC 123), OMN on (CC 124) or controller reset (CC 121).
     AllNotesOff,
     /// Sustain pedal (CC 64): `true` = pedal down.
@@ -42,6 +44,7 @@ pub fn apply_event(engine: &mut Engine, ev: MidiEvent) {
         MidiEvent::NoteOn { note, velocity } => engine.note_on(note, velocity),
         MidiEvent::NoteOff { note } => engine.note_off(note),
         MidiEvent::Bend { semitones } => engine.set_bend(semitones),
+        MidiEvent::ModWheel(value) => engine.set_mod_wheel(value),
         MidiEvent::AllNotesOff => engine.all_notes_off(),
         MidiEvent::Sustain(down) => engine.set_sustain(down),
         MidiEvent::ProgramChange { program } => {
@@ -165,6 +168,7 @@ fn decode(status: u8, data: &[u8]) -> Option<MidiEvent> {
         0xB0 => {
             let controller = data[0];
             match controller {
+                1 => Some(MidiEvent::ModWheel(data[1] as f32 / 127.0)),
                 64 => Some(MidiEvent::Sustain(data[1] >= 64)),
                 121 | 123 | 124 => Some(MidiEvent::AllNotesOff),
                 _ => None,
@@ -233,6 +237,7 @@ impl MidiHandler {
                     }
                     MidiEvent::NoteOff { note } => format!("note off {}", note_name(*note)),
                     MidiEvent::Bend { semitones } => format!("bend {semitones:+.1} st"),
+                    MidiEvent::ModWheel(value) => format!("mod wheel {value:.2}"),
                     MidiEvent::AllNotesOff => "all notes off".into(),
                     MidiEvent::Sustain(down) => {
                         format!("sustain {}", if *down { "on" } else { "off" })
@@ -440,6 +445,30 @@ mod tests {
         p.push(0xC0, &mut out);
         p.push(2, &mut out);
         assert_eq!(out, vec![MidiEvent::ProgramChange { program: 2 }]);
+    }
+
+    #[test]
+    fn mod_wheel_cc1_decode() {
+        let mut p = Parser::new();
+        let mut out = Vec::new();
+        p.push(0xB0, &mut out);
+        p.push(1, &mut out);
+        p.push(127, &mut out);
+        assert_eq!(out, vec![MidiEvent::ModWheel(1.0)]);
+        // Mid position normalizes against 127.
+        let mut p2 = Parser::new();
+        let mut out2 = Vec::new();
+        p2.push(0xB0, &mut out2);
+        p2.push(1, &mut out2);
+        p2.push(64, &mut out2);
+        assert_eq!(out2, vec![MidiEvent::ModWheel(64.0 / 127.0)]);
+        // CC 64 still decodes as sustain alongside it.
+        let mut p3 = Parser::new();
+        let mut out3 = Vec::new();
+        p3.push(0xB0, &mut out3);
+        p3.push(64, &mut out3);
+        p3.push(100, &mut out3);
+        assert_eq!(out3, vec![MidiEvent::Sustain(true)]);
     }
 
     #[test]
