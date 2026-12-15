@@ -55,8 +55,9 @@ pub struct OperatorPatch {
     pub velocity: u8,
     /// LFO amplitude modulation sensitivity 0..=3.
     pub ams: u8,
-    /// Operator waveform 0..=32 (1 = sine, matching the DX7; others are an
-    /// extension — the hardware DX7 uses sine operators only).
+    /// Operator waveform 0..=35 (1 = sine, matching the DX7; 2..=32 are a
+    /// harmonic-series extension; 33 = saw, 34 = square, 35 = pulse 25% —
+    /// extensions the hardware DX7 does not have).
     pub waveform: u8,
 }
 
@@ -197,7 +198,7 @@ impl Patch {
             op.level4 = op.level4.min(99);
             op.velocity = op.velocity.min(7);
             op.ams = op.ams.min(3);
-            op.waveform = op.waveform.min(32);
+            op.waveform = op.waveform.min(35);
         }
     }
 }
@@ -446,7 +447,7 @@ mod tests {
             for op in &p.operators {
                 assert!(op.freq_coarse <= 31);
                 assert!(op.freq_fine <= 99);
-                assert!(op.waveform <= 32);
+                assert!(op.waveform <= 35);
                 for r in [op.rate1, op.rate2, op.rate3, op.rate4] {
                     assert!(r <= 99);
                 }

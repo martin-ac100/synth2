@@ -25,6 +25,15 @@ pub fn group_index(group: &str) -> Option<usize> {
     GROUPS.iter().position(|g| *g == group)
 }
 
+/// Operator waveform indices used across the bank (tables: dx7/operator.rs).
+const W_SINE: u8 = 1;
+/// Saw: all harmonics 1..=32 at 1/k — the sharp synth workhorse.
+const W_SAW: u8 = 33;
+/// Square: odd harmonics 1..=31.
+const W_SQUARE: u8 = 34;
+/// Pulse, 25% duty — thin nasal lead timbre.
+const W_PULSE: u8 = 35;
+
 /// A silent operator (all envelope levels zero).
 fn silent() -> OperatorPatch {
     OperatorPatch {
@@ -117,13 +126,15 @@ fn piano_bank() -> Vec<Patch> {
 // ───────────────────────────────────────────────────────────── e.piano ───
 
 /// One electric-piano recipe: tine ratio/index, tremolo (LFO AMD) and pitch
-/// vibrato (LFO PMD) depths. Algorithm 2 (UI 2) throughout.
+/// vibrato (LFO PMD) depths. Algorithm 2 (UI 2) throughout; `mod_w` colours
+/// the tine modulator (sine for classic tines, square for buzzy clav/harp).
 #[derive(Clone, Copy)]
 struct EpSpec {
     name: &'static str,
     mod_c: u8,
     mod_f: u8,
     mod_l: u8,
+    mod_w: u8,
     att: u8,
     dec: u8,
     amd: u8,
@@ -152,7 +163,7 @@ fn build_ep(s: &EpSpec) -> Patch {
             // OP1 carrier with tremolo sensitivity
             OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, rate1: s.att, rate2: dec, rate3: dec.saturating_sub(22).max(18), rate4: dec.saturating_sub(12).max(20), level1: 72, level2: 50, level3: 34, level4: 11, velocity: s.kvs, ams: if s.amd > 0 { 2 } else { 0 } },
             // OP2 tine modulator with feedback
-            OperatorPatch { freq_coarse: s.mod_c, freq_fine: s.mod_f, detune: 0, waveform: 1, rate1: s.att.saturating_add(4).min(95), rate2: dec.saturating_add(6).min(95), rate3: dec.saturating_sub(16).max(14), rate4: dec.saturating_sub(8).max(16), level1: s.mod_l, level2: 38, level3: 22, level4: 7, velocity: s.kvs.saturating_add(1).min(7), ams: 0 },
+            OperatorPatch { freq_coarse: s.mod_c, freq_fine: s.mod_f, detune: 0, waveform: s.mod_w, rate1: s.att.saturating_add(4).min(95), rate2: dec.saturating_add(6).min(95), rate3: dec.saturating_sub(16).max(14), rate4: dec.saturating_sub(8).max(16), level1: s.mod_l, level2: 38, level3: 22, level4: 7, velocity: s.kvs.saturating_add(1).min(7), ams: 0 },
             silent(),
             silent(),
             silent(),
@@ -163,34 +174,38 @@ fn build_ep(s: &EpSpec) -> Patch {
 
 fn epiano_bank() -> Vec<Patch> {
     let mut bank: Vec<Patch> = vec![PRESETS[0].clone()]; // E.PIANO 1 (legacy)
-    const SPECS: [EpSpec; 25] = [
-        EpSpec { name: "CHORUS E.PIANO", mod_c: 3, mod_f: 50, mod_l: 54, att: 74, dec: 46, amd: 0, pmd: 6, lfo_speed: 30, lfo_delay: 10, fb: 5, kvs: 5, vol: 78 },
-        EpSpec { name: "TREMOLO E.PIANO", mod_c: 3, mod_f: 50, mod_l: 52, att: 72, dec: 44, amd: 22, pmd: 0, lfo_speed: 40, lfo_delay: 0, fb: 5, kvs: 5, vol: 76 },
-        EpSpec { name: "WARM E.PIANO", mod_c: 3, mod_f: 50, mod_l: 44, att: 70, dec: 40, amd: 0, pmd: 0, lfo_speed: 30, lfo_delay: 0, fb: 4, kvs: 4, vol: 74 },
-        EpSpec { name: "BELL E.PIANO", mod_c: 14, mod_f: 0, mod_l: 58, att: 78, dec: 48, amd: 0, pmd: 0, lfo_speed: 30, lfo_delay: 0, fb: 6, kvs: 5, vol: 76 },
-        EpSpec { name: "TWANG E.PIANO", mod_c: 14, mod_f: 0, mod_l: 62, att: 80, dec: 52, amd: 0, pmd: 2, lfo_speed: 28, lfo_delay: 8, fb: 6, kvs: 6, vol: 78 },
-        EpSpec { name: "CLAVINET", mod_c: 1, mod_f: 0, mod_l: 70, att: 85, dec: 55, amd: 0, pmd: 0, lfo_speed: 30, lfo_delay: 0, fb: 7, kvs: 6, vol: 76 },
-        EpSpec { name: "SUITCASE EP", mod_c: 3, mod_f: 50, mod_l: 48, att: 72, dec: 42, amd: 12, pmd: 0, lfo_speed: 36, lfo_delay: 0, fb: 4, kvs: 4, vol: 72 },
-        EpSpec { name: "SWEEP EP", mod_c: 3, mod_f: 50, mod_l: 50, att: 72, dec: 44, amd: 0, pmd: 10, lfo_speed: 32, lfo_delay: 20, fb: 5, kvs: 5, vol: 74 },
-        EpSpec { name: "FUNK EP", mod_c: 2, mod_f: 0, mod_l: 64, att: 82, dec: 48, amd: 8, pmd: 0, lfo_speed: 44, lfo_delay: 0, fb: 6, kvs: 6, vol: 76 },
-        EpSpec { name: "SOFT EP", mod_c: 3, mod_f: 50, mod_l: 40, att: 68, dec: 38, amd: 0, pmd: 0, lfo_speed: 30, lfo_delay: 0, fb: 4, kvs: 3, vol: 70 },
-        EpSpec { name: "HARPSICHORD", mod_c: 5, mod_f: 0, mod_l: 60, att: 88, dec: 62, amd: 0, pmd: 0, lfo_speed: 30, lfo_delay: 0, fb: 6, kvs: 6, vol: 76 },
-        EpSpec { name: "VELVET EP", mod_c: 3, mod_f: 50, mod_l: 46, att: 70, dec: 42, amd: 0, pmd: 4, lfo_speed: 28, lfo_delay: 12, fb: 4, kvs: 4, vol: 74 },
-        EpSpec { name: "CRYSTAL EP", mod_c: 14, mod_f: 50, mod_l: 56, att: 76, dec: 50, amd: 0, pmd: 0, lfo_speed: 30, lfo_delay: 0, fb: 5, kvs: 5, vol: 76 },
-        EpSpec { name: "MIDNIGHT EP", mod_c: 3, mod_f: 50, mod_l: 42, att: 66, dec: 44, amd: 0, pmd: 8, lfo_speed: 26, lfo_delay: 15, fb: 4, kvs: 4, vol: 72 },
-        EpSpec { name: "SUNBURST EP", mod_c: 5, mod_f: 0, mod_l: 58, att: 78, dec: 46, amd: 0, pmd: 3, lfo_speed: 30, lfo_delay: 6, fb: 5, kvs: 5, vol: 78 },
-        EpSpec { name: "COSMIC EP", mod_c: 3, mod_f: 50, mod_l: 48, att: 64, dec: 50, amd: 0, pmd: 12, lfo_speed: 25, lfo_delay: 30, fb: 4, kvs: 4, vol: 72 },
-        EpSpec { name: "ROYAL EP", mod_c: 3, mod_f: 50, mod_l: 52, att: 74, dec: 46, amd: 0, pmd: 5, lfo_speed: 30, lfo_delay: 10, fb: 5, kvs: 5, vol: 76 },
-        EpSpec { name: "SILVER EP", mod_c: 7, mod_f: 0, mod_l: 54, att: 76, dec: 44, amd: 0, pmd: 0, lfo_speed: 30, lfo_delay: 0, fb: 5, kvs: 5, vol: 74 },
-        EpSpec { name: "DARK EP", mod_c: 2, mod_f: 71, mod_l: 40, att: 66, dec: 40, amd: 0, pmd: 0, lfo_speed: 30, lfo_delay: 0, fb: 4, kvs: 3, vol: 72 },
-        EpSpec { name: "BRIGHT EP", mod_c: 5, mod_f: 50, mod_l: 60, att: 80, dec: 48, amd: 0, pmd: 0, lfo_speed: 30, lfo_delay: 0, fb: 6, kvs: 6, vol: 78 },
-        EpSpec { name: "FAT EP", mod_c: 3, mod_f: 50, mod_l: 56, att: 72, dec: 44, amd: 0, pmd: 6, lfo_speed: 29, lfo_delay: 14, fb: 5, kvs: 5, vol: 76 },
-        EpSpec { name: "CHIME EP", mod_c: 14, mod_f: 50, mod_l: 54, att: 78, dec: 46, amd: 6, pmd: 0, lfo_speed: 42, lfo_delay: 0, fb: 5, kvs: 5, vol: 74 },
-        EpSpec { name: "GLASS EP", mod_c: 9, mod_f: 0, mod_l: 56, att: 78, dec: 46, amd: 0, pmd: 4, lfo_speed: 30, lfo_delay: 8, fb: 5, kvs: 5, vol: 74 },
-        EpSpec { name: "WOBBLE EP", mod_c: 3, mod_f: 50, mod_l: 48, att: 70, dec: 42, amd: 0, pmd: 16, lfo_speed: 35, lfo_delay: 5, fb: 4, kvs: 4, vol: 72 },
-        EpSpec { name: "DRIFT EP", mod_c: 3, mod_f: 50, mod_l: 46, att: 68, dec: 44, amd: 0, pmd: 8, lfo_speed: 25, lfo_delay: 40, fb: 4, kvs: 4, vol: 72 },
+    const SPECS: [EpSpec; 24] = [
+        EpSpec { name: "CHORUS E.PIANO", mod_c: 3, mod_f: 50, mod_l: 54, mod_w: W_SINE, att: 74, dec: 46, amd: 0, pmd: 6, lfo_speed: 30, lfo_delay: 10, fb: 5, kvs: 5, vol: 78 },
+        EpSpec { name: "TREMOLO E.PIANO", mod_c: 3, mod_f: 50, mod_l: 52, mod_w: W_SINE, att: 72, dec: 44, amd: 22, pmd: 0, lfo_speed: 40, lfo_delay: 0, fb: 5, kvs: 5, vol: 76 },
+        EpSpec { name: "WARM E.PIANO", mod_c: 3, mod_f: 50, mod_l: 44, mod_w: W_SINE, att: 70, dec: 40, amd: 0, pmd: 0, lfo_speed: 30, lfo_delay: 0, fb: 4, kvs: 4, vol: 74 },
+        EpSpec { name: "BELL E.PIANO", mod_c: 14, mod_f: 0, mod_l: 58, mod_w: W_SINE, att: 78, dec: 48, amd: 0, pmd: 0, lfo_speed: 30, lfo_delay: 0, fb: 6, kvs: 5, vol: 76 },
+        EpSpec { name: "TWANG E.PIANO", mod_c: 14, mod_f: 0, mod_l: 62, mod_w: W_SINE, att: 80, dec: 52, amd: 0, pmd: 2, lfo_speed: 28, lfo_delay: 8, fb: 6, kvs: 6, vol: 78 },
+        EpSpec { name: "CLAVINET", mod_c: 1, mod_f: 0, mod_l: 70, mod_w: W_SQUARE, att: 85, dec: 55, amd: 0, pmd: 0, lfo_speed: 30, lfo_delay: 0, fb: 7, kvs: 6, vol: 76 },
+        EpSpec { name: "SUITCASE EP", mod_c: 3, mod_f: 50, mod_l: 48, mod_w: W_SINE, att: 72, dec: 42, amd: 12, pmd: 0, lfo_speed: 36, lfo_delay: 0, fb: 4, kvs: 4, vol: 72 },
+        EpSpec { name: "SWEEP EP", mod_c: 3, mod_f: 50, mod_l: 50, mod_w: W_SINE, att: 72, dec: 44, amd: 0, pmd: 10, lfo_speed: 32, lfo_delay: 20, fb: 5, kvs: 5, vol: 74 },
+        EpSpec { name: "FUNK EP", mod_c: 2, mod_f: 0, mod_l: 64, mod_w: W_SINE, att: 82, dec: 48, amd: 8, pmd: 0, lfo_speed: 44, lfo_delay: 0, fb: 6, kvs: 6, vol: 76 },
+        EpSpec { name: "SOFT EP", mod_c: 3, mod_f: 50, mod_l: 40, mod_w: W_SINE, att: 68, dec: 38, amd: 0, pmd: 0, lfo_speed: 30, lfo_delay: 0, fb: 4, kvs: 3, vol: 70 },
+        EpSpec { name: "HARPSICHORD", mod_c: 7, mod_f: 0, mod_l: 60, mod_w: W_SQUARE, att: 88, dec: 62, amd: 0, pmd: 0, lfo_speed: 30, lfo_delay: 0, fb: 6, kvs: 6, vol: 76 },
+        EpSpec { name: "VELVET EP", mod_c: 3, mod_f: 50, mod_l: 46, mod_w: W_SINE, att: 70, dec: 42, amd: 0, pmd: 4, lfo_speed: 28, lfo_delay: 12, fb: 4, kvs: 4, vol: 74 },
+        EpSpec { name: "CRYSTAL EP", mod_c: 21, mod_f: 50, mod_l: 56, mod_w: W_SINE, att: 76, dec: 50, amd: 0, pmd: 0, lfo_speed: 30, lfo_delay: 0, fb: 5, kvs: 5, vol: 76 },
+        EpSpec { name: "MIDNIGHT EP", mod_c: 3, mod_f: 50, mod_l: 42, mod_w: W_SINE, att: 66, dec: 44, amd: 0, pmd: 8, lfo_speed: 26, lfo_delay: 15, fb: 4, kvs: 4, vol: 72 },
+        EpSpec { name: "SUNBURST EP", mod_c: 5, mod_f: 0, mod_l: 58, mod_w: W_SINE, att: 78, dec: 46, amd: 0, pmd: 3, lfo_speed: 30, lfo_delay: 6, fb: 5, kvs: 5, vol: 78 },
+        EpSpec { name: "COSMIC EP", mod_c: 3, mod_f: 50, mod_l: 48, mod_w: W_SINE, att: 64, dec: 50, amd: 0, pmd: 12, lfo_speed: 25, lfo_delay: 30, fb: 4, kvs: 4, vol: 72 },
+        EpSpec { name: "ROYAL EP", mod_c: 3, mod_f: 50, mod_l: 52, mod_w: W_SINE, att: 74, dec: 46, amd: 0, pmd: 5, lfo_speed: 30, lfo_delay: 10, fb: 5, kvs: 5, vol: 76 },
+        EpSpec { name: "SILVER EP", mod_c: 7, mod_f: 0, mod_l: 54, mod_w: W_SINE, att: 76, dec: 44, amd: 0, pmd: 0, lfo_speed: 30, lfo_delay: 0, fb: 5, kvs: 5, vol: 74 },
+        EpSpec { name: "DARK EP", mod_c: 2, mod_f: 71, mod_l: 40, mod_w: W_SINE, att: 66, dec: 40, amd: 0, pmd: 0, lfo_speed: 30, lfo_delay: 0, fb: 4, kvs: 3, vol: 72 },
+        EpSpec { name: "BRIGHT EP", mod_c: 5, mod_f: 50, mod_l: 60, mod_w: W_SINE, att: 80, dec: 48, amd: 0, pmd: 0, lfo_speed: 30, lfo_delay: 0, fb: 6, kvs: 6, vol: 78 },
+        EpSpec { name: "FAT EP", mod_c: 3, mod_f: 50, mod_l: 56, mod_w: W_SINE, att: 72, dec: 44, amd: 0, pmd: 6, lfo_speed: 29, lfo_delay: 14, fb: 5, kvs: 5, vol: 76 },
+        EpSpec { name: "CHIME EP", mod_c: 14, mod_f: 50, mod_l: 54, mod_w: W_SINE, att: 78, dec: 46, amd: 6, pmd: 0, lfo_speed: 42, lfo_delay: 0, fb: 5, kvs: 5, vol: 74 },
+        EpSpec { name: "GLASS EP", mod_c: 9, mod_f: 0, mod_l: 56, mod_w: W_SINE, att: 78, dec: 46, amd: 0, pmd: 4, lfo_speed: 30, lfo_delay: 8, fb: 5, kvs: 5, vol: 74 },
+        EpSpec { name: "WOBBLE EP", mod_c: 3, mod_f: 50, mod_l: 48, mod_w: W_SINE, att: 70, dec: 42, amd: 0, pmd: 16, lfo_speed: 35, lfo_delay: 5, fb: 4, kvs: 4, vol: 72 },
     ];
     bank.extend(SPECS.iter().map(build_ep));
+    // A tower-topology EP: genuinely fatter than the two-op voices above.
+    bank.push(build_tower(&TowerSpec {
+        name: "TOWER EP", group: "e.piano", w: W_SINE, fb: 5, bright: 60,
+        att: 70, dec: 46, rel: 44, pmd: 6, speed: 26, delay: 10, vol: 76,
+    }));
     bank
 }
 
@@ -299,7 +314,8 @@ fn organ_bank() -> Vec<Patch> {
 // ─────────────────────────────────────────────────────────── strings ───
 
 /// One ensemble-strings recipe: slow attack, detuned unisons on algorithm
-/// 19 (UI 19: OP2→OP1, OP3→OP2, OP6→OP4+OP5) with light vibrato.
+/// 19 (UI 19: OP2→OP1, OP3→OP2, OP6→OP4+OP5) with light vibrato and
+/// optional tremolo (LFO AMD on the carriers).
 #[derive(Clone, Copy)]
 struct StringSpec {
     name: &'static str,
@@ -308,6 +324,7 @@ struct StringSpec {
     bright: u8,
     sus: u8,
     pmd: u8,
+    amd: u8,
     lfo_speed: u8,
     lfo_delay: u8,
     det: i8,
@@ -323,21 +340,21 @@ fn build_string(s: &StringSpec) -> Patch {
         feedback: 2,
         lfo_speed: s.lfo_speed,
         lfo_delay: s.lfo_delay,
-        lfo_amd: 0,
+        lfo_amd: s.amd,
         lfo_pmd: s.pmd,
         lfo_wave: 4,
         volume: s.vol,
         operators: [
-            // OP1 carrier: the body, slow swell
-            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, rate1: s.att, rate2: s.dec, rate3: 26, rate4: 30, level1: 74, level2: s.sus, level3: s.sus.saturating_mul(7) / 10, level4: 18, velocity: 2, ams: 0 },
+            // OP1 carrier: the body, slow swell; tremolo lands here
+            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, rate1: s.att, rate2: s.dec, rate3: 26, rate4: 30, level1: 74, level2: s.sus, level3: s.sus.saturating_mul(7) / 10, level4: 18, velocity: 2, ams: if s.amd > 0 { 2 } else { 0 } },
             // OP2 modulator: brightness index
             OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: det, waveform: 1, rate1: s.att, rate2: s.dec, rate3: 26, rate4: 30, level1: s.bright, level2: s.bright.saturating_mul(6) / 10, level3: s.bright.saturating_mul(4) / 10, level4: 10, velocity: 0, ams: 0 },
             // OP3 sub-octave glue
             OperatorPatch { freq_coarse: 0, freq_fine: 50, detune: -det, waveform: 1, rate1: s.att, rate2: s.dec, rate3: 27, rate4: 31, level1: 44, level2: s.sus.saturating_mul(6) / 10, level3: s.sus.saturating_mul(4) / 10, level4: 9, velocity: 0, ams: 0 },
             // OP4 carrier 2x, detuned down: unison width
-            OperatorPatch { freq_coarse: 2, freq_fine: 0, detune: -det, waveform: 1, rate1: s.att, rate2: s.dec, rate3: 27, rate4: 31, level1: 54, level2: s.sus.saturating_mul(7) / 10, level3: s.sus.saturating_mul(5) / 10, level4: 14, velocity: 0, ams: 0 },
+            OperatorPatch { freq_coarse: 2, freq_fine: 0, detune: -det, waveform: 1, rate1: s.att, rate2: s.dec, rate3: 27, rate4: 31, level1: 54, level2: s.sus.saturating_mul(7) / 10, level3: s.sus.saturating_mul(5) / 10, level4: 14, velocity: 0, ams: if s.amd > 0 { 2 } else { 0 } },
             // OP5 carrier 2x, detuned up: unison width
-            OperatorPatch { freq_coarse: 2, freq_fine: 0, detune: det + 1, waveform: 1, rate1: s.att, rate2: s.dec, rate3: 27, rate4: 31, level1: 51, level2: s.sus.saturating_mul(7) / 10, level3: s.sus.saturating_mul(5) / 10, level4: 13, velocity: 0, ams: 0 },
+            OperatorPatch { freq_coarse: 2, freq_fine: 0, detune: det + 1, waveform: 1, rate1: s.att, rate2: s.dec, rate3: 27, rate4: 31, level1: 51, level2: s.sus.saturating_mul(7) / 10, level3: s.sus.saturating_mul(5) / 10, level4: 13, velocity: 0, ams: if s.amd > 0 { 2 } else { 0 } },
             // OP6 modulator 4x, feedback: upper sheen into OP4/OP5
             OperatorPatch { freq_coarse: 4, freq_fine: 0, detune: 0, waveform: 1, rate1: s.att, rate2: s.dec, rate3: 27, rate4: 31, level1: 49, level2: s.bright.saturating_mul(5) / 10, level3: s.bright.saturating_mul(3) / 10, level4: 11, velocity: 0, ams: 0 },
         ],
@@ -346,35 +363,194 @@ fn build_string(s: &StringSpec) -> Patch {
 
 fn strings_bank() -> Vec<Patch> {
     const SPECS: [StringSpec; 24] = [
-        StringSpec { name: "WARM STRINGS", att: 35, dec: 30, bright: 51, sus: 59, pmd: 6, lfo_speed: 28, lfo_delay: 15, det: 3, vol: 72 },
-        StringSpec { name: "SYNTH STRINGS", att: 30, dec: 28, bright: 58, sus: 61, pmd: 8, lfo_speed: 30, lfo_delay: 12, det: 4, vol: 74 },
-        StringSpec { name: "FULL STRINGS", att: 32, dec: 29, bright: 54, sus: 60, pmd: 5, lfo_speed: 26, lfo_delay: 18, det: 3, vol: 74 },
-        StringSpec { name: "CHAMBER STRINGS", att: 38, dec: 31, bright: 48, sus: 57, pmd: 4, lfo_speed: 24, lfo_delay: 20, det: 2, vol: 70 },
-        StringSpec { name: "SOLO VIOLIN", att: 40, dec: 30, bright: 62, sus: 58, pmd: 9, lfo_speed: 32, lfo_delay: 10, det: 2, vol: 72 },
-        StringSpec { name: "SOLO CELLO", att: 42, dec: 32, bright: 46, sus: 56, pmd: 8, lfo_speed: 30, lfo_delay: 12, det: 2, vol: 70 },
-        StringSpec { name: "VIOLIN SECTION", att: 34, dec: 29, bright: 56, sus: 59, pmd: 6, lfo_speed: 28, lfo_delay: 15, det: 3, vol: 72 },
-        StringSpec { name: "CELLO CHOIR", att: 36, dec: 31, bright: 44, sus: 55, pmd: 6, lfo_speed: 26, lfo_delay: 18, det: 2, vol: 70 },
-        StringSpec { name: "DOUBLE BASS", att: 40, dec: 33, bright: 38, sus: 52, pmd: 4, lfo_speed: 22, lfo_delay: 22, det: 1, vol: 68 },
-        StringSpec { name: "VIOLA", att: 36, dec: 30, bright: 48, sus: 56, pmd: 5, lfo_speed: 26, lfo_delay: 18, det: 2, vol: 70 },
-        StringSpec { name: "ENSEMBLE STRINGS", att: 33, dec: 29, bright: 52, sus: 59, pmd: 6, lfo_speed: 27, lfo_delay: 16, det: 4, vol: 72 },
-        StringSpec { name: "TREMOLO STRINGS", att: 30, dec: 28, bright: 56, sus: 58, pmd: 0, lfo_speed: 50, lfo_delay: 0, det: 3, vol: 70 },
-        StringSpec { name: "SUSTAINED VIOLINS", att: 30, dec: 26, bright: 50, sus: 62, pmd: 5, lfo_speed: 25, lfo_delay: 20, det: 3, vol: 72 },
-        StringSpec { name: "PIZZICATO", att: 70, dec: 55, bright: 60, sus: 20, pmd: 0, lfo_speed: 30, lfo_delay: 0, det: 2, vol: 72 },
-        StringSpec { name: "CRYSTAL STRINGS", att: 34, dec: 28, bright: 60, sus: 57, pmd: 10, lfo_speed: 30, lfo_delay: 14, det: 3, vol: 72 },
-        StringSpec { name: "DARK STRINGS", att: 36, dec: 30, bright: 42, sus: 54, pmd: 4, lfo_speed: 24, lfo_delay: 20, det: 2, vol: 68 },
-        StringSpec { name: "BRIGHT STRINGS", att: 32, dec: 28, bright: 64, sus: 60, pmd: 7, lfo_speed: 29, lfo_delay: 12, det: 3, vol: 74 },
-        StringSpec { name: "WIDE STRINGS", att: 33, dec: 29, bright: 52, sus: 58, pmd: 5, lfo_speed: 26, lfo_delay: 18, det: 5, vol: 72 },
-        StringSpec { name: "FAT STRINGS", att: 34, dec: 30, bright: 56, sus: 60, pmd: 6, lfo_speed: 27, lfo_delay: 15, det: 4, vol: 74 },
-        StringSpec { name: "CINEMA STRINGS", att: 31, dec: 28, bright: 54, sus: 60, pmd: 7, lfo_speed: 28, lfo_delay: 14, det: 3, vol: 74 },
-        StringSpec { name: "EPIC STRINGS", att: 28, dec: 27, bright: 60, sus: 62, pmd: 9, lfo_speed: 30, lfo_delay: 12, det: 4, vol: 76 },
-        StringSpec { name: "SOFT STRINGS", att: 40, dec: 31, bright: 44, sus: 55, pmd: 4, lfo_speed: 24, lfo_delay: 22, det: 2, vol: 66 },
-        StringSpec { name: "SHIMMER STRINGS", att: 32, dec: 28, bright: 58, sus: 58, pmd: 12, lfo_speed: 32, lfo_delay: 20, det: 4, vol: 72 },
-        StringSpec { name: "ANGEL STRINGS", att: 38, dec: 29, bright: 50, sus: 57, pmd: 6, lfo_speed: 26, lfo_delay: 24, det: 3, vol: 70 },
+        StringSpec { name: "WARM STRINGS", att: 35, dec: 30, bright: 51, sus: 59, pmd: 6, amd: 0, lfo_speed: 28, lfo_delay: 15, det: 3, vol: 72 },
+        StringSpec { name: "SYNTH STRINGS", att: 30, dec: 28, bright: 58, sus: 61, pmd: 8, amd: 0, lfo_speed: 30, lfo_delay: 12, det: 4, vol: 74 },
+        StringSpec { name: "FULL STRINGS", att: 32, dec: 29, bright: 54, sus: 60, pmd: 5, amd: 0, lfo_speed: 26, lfo_delay: 18, det: 3, vol: 74 },
+        StringSpec { name: "CHAMBER STRINGS", att: 38, dec: 31, bright: 48, sus: 57, pmd: 4, amd: 0, lfo_speed: 24, lfo_delay: 20, det: 2, vol: 70 },
+        StringSpec { name: "SOLO VIOLIN", att: 40, dec: 30, bright: 62, sus: 58, pmd: 9, amd: 0, lfo_speed: 32, lfo_delay: 10, det: 2, vol: 72 },
+        StringSpec { name: "SOLO CELLO", att: 42, dec: 32, bright: 46, sus: 56, pmd: 8, amd: 0, lfo_speed: 30, lfo_delay: 12, det: 2, vol: 70 },
+        StringSpec { name: "VIOLIN SECTION", att: 34, dec: 29, bright: 56, sus: 59, pmd: 6, amd: 0, lfo_speed: 28, lfo_delay: 15, det: 3, vol: 72 },
+        StringSpec { name: "CELLO CHOIR", att: 36, dec: 31, bright: 44, sus: 55, pmd: 6, amd: 0, lfo_speed: 26, lfo_delay: 18, det: 2, vol: 70 },
+        StringSpec { name: "DOUBLE BASS", att: 40, dec: 33, bright: 38, sus: 52, pmd: 4, amd: 0, lfo_speed: 22, lfo_delay: 22, det: 1, vol: 68 },
+        StringSpec { name: "VIOLA", att: 36, dec: 30, bright: 48, sus: 56, pmd: 5, amd: 0, lfo_speed: 26, lfo_delay: 18, det: 2, vol: 70 },
+        StringSpec { name: "ENSEMBLE STRINGS", att: 33, dec: 29, bright: 52, sus: 59, pmd: 6, amd: 0, lfo_speed: 27, lfo_delay: 16, det: 4, vol: 72 },
+        StringSpec { name: "TREMOLO STRINGS", att: 30, dec: 28, bright: 56, sus: 58, pmd: 0, amd: 18, lfo_speed: 50, lfo_delay: 0, det: 3, vol: 70 },
+        StringSpec { name: "SUSTAINED VIOLINS", att: 30, dec: 26, bright: 50, sus: 62, pmd: 5, amd: 0, lfo_speed: 25, lfo_delay: 20, det: 3, vol: 72 },
+        StringSpec { name: "PIZZICATO", att: 70, dec: 55, bright: 60, sus: 20, pmd: 0, amd: 0, lfo_speed: 30, lfo_delay: 0, det: 2, vol: 72 },
+        StringSpec { name: "CRYSTAL STRINGS", att: 34, dec: 28, bright: 60, sus: 57, pmd: 10, amd: 0, lfo_speed: 30, lfo_delay: 14, det: 3, vol: 72 },
+        StringSpec { name: "DARK STRINGS", att: 36, dec: 30, bright: 42, sus: 54, pmd: 4, amd: 0, lfo_speed: 24, lfo_delay: 20, det: 2, vol: 68 },
+        StringSpec { name: "BRIGHT STRINGS", att: 32, dec: 28, bright: 64, sus: 60, pmd: 7, amd: 0, lfo_speed: 29, lfo_delay: 12, det: 3, vol: 74 },
+        StringSpec { name: "WIDE STRINGS", att: 33, dec: 29, bright: 52, sus: 58, pmd: 5, amd: 0, lfo_speed: 26, lfo_delay: 18, det: 5, vol: 72 },
+        StringSpec { name: "FAT STRINGS", att: 34, dec: 30, bright: 56, sus: 60, pmd: 6, amd: 0, lfo_speed: 27, lfo_delay: 15, det: 4, vol: 74 },
+        StringSpec { name: "CINEMA STRINGS", att: 31, dec: 28, bright: 54, sus: 60, pmd: 7, amd: 0, lfo_speed: 28, lfo_delay: 14, det: 3, vol: 74 },
+        StringSpec { name: "EPIC STRINGS", att: 28, dec: 27, bright: 60, sus: 62, pmd: 9, amd: 0, lfo_speed: 30, lfo_delay: 12, det: 4, vol: 76 },
+        StringSpec { name: "STACCATO STRINGS", att: 62, dec: 48, bright: 62, sus: 14, pmd: 0, amd: 0, lfo_speed: 30, lfo_delay: 0, det: 2, vol: 72 },
+        StringSpec { name: "SHIMMER STRINGS", att: 32, dec: 28, bright: 58, sus: 58, pmd: 12, amd: 0, lfo_speed: 32, lfo_delay: 20, det: 4, vol: 72 },
+        StringSpec { name: "ANGEL STRINGS", att: 38, dec: 29, bright: 56, sus: 57, pmd: 12, amd: 0, lfo_speed: 26, lfo_delay: 24, det: 6, vol: 70 },
     ];
     SPECS.iter().map(build_string).collect()
 }
 
 // ───────────────────────────────────────────────────────────── synth ───
+
+/// Sharp two-operator FM voice (UI 2: OP2 feedback-modulates the OP1
+/// carrier; the remaining operators stay silent). Both operators share the
+/// waveform `w` — sine, saw, square or pulse — so the timbre stays coherent;
+/// `mod_fc`/`mod_l` set the modulator ratio and bite, `fb` the feedback grit.
+#[derive(Clone, Copy)]
+struct Fm2Spec {
+    name: &'static str,
+    group: &'static str,
+    fb: u8,
+    w: u8,
+    mod_fc: u8,
+    mod_f: u8,
+    mod_l: u8,
+    att: u8,
+    dec: u8,
+    sus: u8,
+    rel: u8,
+    kvs: u8,
+    pmd: u8,
+    speed: u8,
+    delay: u8,
+    vol: u8,
+}
+
+fn build_fm2(s: &Fm2Spec) -> Patch {
+    Patch {
+        name: s.name.into(),
+        group: s.group.into(),
+        algorithm: 1, // UI 2: OP2 -> OP1 with OP2 feedback
+        feedback: s.fb,
+        lfo_speed: s.speed,
+        lfo_delay: s.delay,
+        lfo_amd: 0,
+        lfo_pmd: s.pmd,
+        lfo_wave: 4,
+        volume: s.vol,
+        operators: [
+            // OP1 carrier
+            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: s.w, rate1: s.att, rate2: s.dec, rate3: s.dec.saturating_sub(24).max(18), rate4: s.rel, level1: 76, level2: s.sus, level3: s.sus.saturating_mul(7) / 10, level4: 20, velocity: s.kvs, ams: 0 },
+            // OP2 feedback modulator
+            OperatorPatch { freq_coarse: s.mod_fc, freq_fine: s.mod_f, detune: 0, waveform: s.w, rate1: s.att.saturating_add(2).min(95), rate2: s.dec.saturating_add(4).min(95), rate3: s.dec.saturating_sub(18).max(16), rate4: s.rel.saturating_add(4).min(95), level1: s.mod_l, level2: 42, level3: 28, level4: 13, velocity: s.kvs.saturating_add(1).min(7), ams: 0 },
+            silent(),
+            silent(),
+            silent(),
+            silent(),
+        ],
+    }
+}
+
+/// UI 24 saw ensemble (the "supersaw" wall): five detuned saw carriers mixed
+/// into one voice. OP6 is UI 24's only modulator and stays silent, so all
+/// five carriers are pure and the detune fan-out (±7 cents max) sets the
+/// width. `ratios` picks each voice's octave (0 sub, 1 unison, 2 octave).
+#[derive(Clone, Copy)]
+struct SupersawSpec {
+    name: &'static str,
+    ratios: [u8; 5],
+    spread: i8,
+    att: u8,
+    dec: u8,
+    sus: u8,
+    rel: u8,
+    pmd: u8,
+    speed: u8,
+    delay: u8,
+    vol: u8,
+}
+
+fn build_supersaw(s: &SupersawSpec) -> Patch {
+    let sp = s.spread.clamp(1, 7);
+    // Fan-out keeps every voice inside the ±7-cent detune limit.
+    let dets = [0i8, sp, -sp, sp - 1, 1 - sp];
+    let levels = [66u8, 58, 58, 50, 50];
+    let voice = |fc: u8, det: i8, level: u8, vel: u8| OperatorPatch {
+        freq_coarse: fc,
+        freq_fine: 0,
+        detune: det,
+        waveform: W_SAW,
+        rate1: s.att,
+        rate2: s.dec,
+        rate3: 26,
+        rate4: s.rel,
+        level1: level,
+        level2: s.sus,
+        level3: s.sus.saturating_mul(7) / 10,
+        level4: 22,
+        velocity: vel,
+        ams: 0,
+    };
+    Patch {
+        name: s.name.into(),
+        group: "synth".into(),
+        algorithm: 23, // UI 24: OP1..OP5 carriers; OP6 (modulator) silent
+        feedback: 0,
+        lfo_speed: s.speed,
+        lfo_delay: s.delay,
+        lfo_amd: 0,
+        lfo_pmd: s.pmd,
+        lfo_wave: 4,
+        volume: s.vol,
+        operators: [
+            voice(s.ratios[0], dets[0], levels[0], 5),
+            voice(s.ratios[1], dets[1], levels[1], 0),
+            voice(s.ratios[2], dets[2], levels[2], 0),
+            voice(s.ratios[3], dets[3], levels[3], 0),
+            voice(s.ratios[4], dets[4], levels[4], 0),
+            silent(),
+        ],
+    }
+}
+
+/// UI 16 FM tower: OP6→OP5→OP4→OP3→OP2 stack into the OP1 carrier (feedback
+/// on OP6). Every operator uses waveform `w`, so a saw table makes a sharp
+/// stack while sine stays classic.
+#[derive(Clone, Copy)]
+struct TowerSpec {
+    name: &'static str,
+    group: &'static str,
+    w: u8,
+    fb: u8,
+    bright: u8, // OP2 level: the tower's bite
+    att: u8,
+    dec: u8,
+    rel: u8,
+    pmd: u8,
+    speed: u8,
+    delay: u8,
+    vol: u8,
+}
+
+fn build_tower(s: &TowerSpec) -> Patch {
+    Patch {
+        name: s.name.into(),
+        group: s.group.into(),
+        algorithm: 15, // UI 16: pure FM tower into OP1
+        feedback: s.fb,
+        lfo_speed: s.speed,
+        lfo_delay: s.delay,
+        lfo_amd: 0,
+        lfo_pmd: s.pmd,
+        lfo_wave: 4,
+        volume: s.vol,
+        operators: [
+            // OP1 carrier
+            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: s.w, rate1: s.att, rate2: s.dec, rate3: s.dec.saturating_sub(12).max(30), rate4: s.rel, level1: 77, level2: 61, level3: 47, level4: 29, velocity: 7, ams: 0 },
+            // OP2 tower root (2x)
+            OperatorPatch { freq_coarse: 2, freq_fine: 0, detune: 0, waveform: s.w, rate1: s.att.saturating_add(2).min(95), rate2: s.dec.saturating_add(4).min(95), rate3: s.dec.saturating_sub(10).max(30), rate4: s.rel.saturating_add(2).min(95), level1: s.bright, level2: 44, level3: 31, level4: 17, velocity: 5, ams: 0 },
+            // OP3 (1x)
+            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: s.w, rate1: s.att.saturating_add(4).min(95), rate2: s.dec.saturating_add(6).min(95), rate3: s.dec.saturating_sub(8).max(28), rate4: s.rel.saturating_add(4).min(95), level1: 49, level2: 35, level3: 24, level4: 13, velocity: 0, ams: 0 },
+            // OP4 (4x)
+            OperatorPatch { freq_coarse: 4, freq_fine: 0, detune: 0, waveform: s.w, rate1: s.att.saturating_add(6).min(95), rate2: s.dec.saturating_add(8).min(95), rate3: s.dec.saturating_sub(6).max(26), rate4: s.rel.saturating_add(6).min(95), level1: 44, level2: 31, level3: 21, level4: 11, velocity: 0, ams: 0 },
+            // OP5 (2x + fine)
+            OperatorPatch { freq_coarse: 2, freq_fine: 50, detune: 0, waveform: s.w, rate1: s.att.saturating_add(8).min(95), rate2: s.dec.saturating_add(10).min(95), rate3: s.dec.saturating_sub(4).max(24), rate4: s.rel.saturating_add(8).min(95), level1: 41, level2: 29, level3: 19, level4: 9, velocity: 0, ams: 0 },
+            // OP6 tower top (3x), feedback source
+            OperatorPatch { freq_coarse: 3, freq_fine: 0, detune: 0, waveform: s.w, rate1: s.att.saturating_add(10).min(95), rate2: s.dec.saturating_add(12).min(95), rate3: s.dec.saturating_sub(2).max(22), rate4: s.rel.saturating_add(10).min(95), level1: 39, level2: 27, level3: 17, level4: 7, velocity: 0, ams: 0 },
+        ],
+    }
+}
 
 /// Bell/percussion voice: algorithm 22 (UI 22: OP2→OP1, OP6→OP3+OP4+OP5),
 /// fast decay to silence — chimes, glocks, xylophones, vibes, mallets.
@@ -416,15 +592,38 @@ fn synth_bank() -> Vec<Patch> {
         PRESETS[4].clone(), // GLASS KEY (legacy)
         PRESETS[6].clone(), // BREAK FREE BRASS (legacy)
     ];
+    // Sharp two-operator FM voices — the saw/square/pulse tables do the work.
+    const FM2: [Fm2Spec; 6] = [
+        Fm2Spec { name: "SAW LEAD", group: "synth", fb: 7, w: W_SAW, mod_fc: 1, mod_f: 0, mod_l: 66, att: 72, dec: 50, sus: 56, rel: 46, kvs: 6, pmd: 4, speed: 28, delay: 6, vol: 80 },
+        Fm2Spec { name: "ACID SAW", group: "synth", fb: 7, w: W_SAW, mod_fc: 2, mod_f: 0, mod_l: 70, att: 80, dec: 55, sus: 50, rel: 50, kvs: 7, pmd: 0, speed: 24, delay: 0, vol: 80 },
+        Fm2Spec { name: "SQUARE LEAD", group: "synth", fb: 6, w: W_SQUARE, mod_fc: 1, mod_f: 0, mod_l: 62, att: 70, dec: 48, sus: 55, rel: 44, kvs: 6, pmd: 5, speed: 30, delay: 8, vol: 78 },
+        Fm2Spec { name: "PULSE LEAD", group: "synth", fb: 7, w: W_PULSE, mod_fc: 1, mod_f: 0, mod_l: 64, att: 72, dec: 50, sus: 54, rel: 46, kvs: 6, pmd: 6, speed: 26, delay: 10, vol: 78 },
+        Fm2Spec { name: "SAW BASS", group: "synth", fb: 6, w: W_SAW, mod_fc: 1, mod_f: 0, mod_l: 60, att: 82, dec: 55, sus: 52, rel: 52, kvs: 7, pmd: 0, speed: 20, delay: 0, vol: 84 },
+        Fm2Spec { name: "PULSE BASS", group: "synth", fb: 6, w: W_PULSE, mod_fc: 2, mod_f: 0, mod_l: 58, att: 84, dec: 52, sus: 50, rel: 50, kvs: 7, pmd: 0, speed: 20, delay: 0, vol: 82 },
+    ];
+    bank.extend(FM2.iter().map(build_fm2));
+    // Supersaw walls: five detuned saw carriers per voice (UI 24).
+    const SUPERSAWS: [SupersawSpec; 6] = [
+        SupersawSpec { name: "SUPER SAW", ratios: [1, 1, 1, 1, 1], spread: 4, att: 70, dec: 48, sus: 56, rel: 44, pmd: 5, speed: 28, delay: 6, vol: 78 },
+        SupersawSpec { name: "FAT SAW", ratios: [1, 1, 1, 2, 2], spread: 6, att: 68, dec: 46, sus: 55, rel: 42, pmd: 6, speed: 26, delay: 8, vol: 78 },
+        SupersawSpec { name: "WIDE SAW", ratios: [1, 1, 1, 1, 1], spread: 7, att: 34, dec: 30, sus: 58, rel: 34, pmd: 8, speed: 26, delay: 16, vol: 74 },
+        SupersawSpec { name: "SAW STACK", ratios: [1, 1, 2, 2, 1], spread: 3, att: 66, dec: 44, sus: 54, rel: 40, pmd: 4, speed: 30, delay: 4, vol: 78 },
+        SupersawSpec { name: "SAW STRINGS", ratios: [1, 1, 1, 1, 1], spread: 5, att: 32, dec: 28, sus: 60, rel: 32, pmd: 7, speed: 28, delay: 14, vol: 74 },
+        SupersawSpec { name: "SAW WINDS", ratios: [1, 1, 1, 1, 2], spread: 6, att: 36, dec: 30, sus: 60, rel: 40, pmd: 9, speed: 26, delay: 20, vol: 74 },
+    ];
+    bank.extend(SUPERSAWS.iter().map(build_supersaw));
+    // Sharp FM-tower brass.
+    bank.push(build_tower(&TowerSpec {
+        name: "SAW BRASS", group: "synth", w: W_SAW, fb: 5, bright: 62,
+        att: 66, dec: 48, rel: 44, pmd: 5, speed: 26, delay: 8, vol: 80,
+    }));
     // Mallets and bells (algorithm 22).
     bank.push(build_bell("CHIME BELLS", 14, 0, 60, 82, 60, 55, 6, 0, 30, 76));
     bank.push(build_bell("TUBULAR", 7, 0, 64, 80, 66, 58, 6, 0, 30, 76));
     bank.push(build_bell("GLOCKENSPIEL", 14, 50, 58, 88, 52, 50, 7, 0, 30, 74));
     bank.push(build_bell("XYLOPHONE", 9, 0, 62, 90, 44, 46, 7, 0, 30, 74));
     bank.push(build_bell("VIBRAPHONE", 5, 0, 56, 80, 58, 54, 6, 16, 40, 74));
-    bank.push(build_bell("MARIMBA", 5, 0, 58, 82, 50, 50, 6, 0, 30, 72));
-    bank.push(build_bell("DULCIMER", 7, 37, 60, 86, 54, 52, 6, 0, 30, 72));
-    // Pads (algorithm 19).
+    // Sine pads (algorithm 19).
     let pad = |name: &str, att: u8, bright: u8, pmd: u8, delay: u8, det: i8, vol: u8| Patch {
         name: name.into(),
         group: "synth".into(),
@@ -446,97 +645,7 @@ fn synth_bank() -> Vec<Patch> {
         ],
     };
     bank.push(pad("WARM PAD", 34, 48, 5, 20, 3, 70));
-    bank.push(pad("WIDE PAD", 32, 52, 7, 16, 5, 72));
-    bank.push(pad("SHIMMER PAD", 33, 56, 12, 24, 4, 72));
-    bank.push(pad("DARK PAD", 36, 42, 4, 22, 2, 68));
     bank.push(pad("SPACE PAD", 30, 50, 14, 30, 4, 70));
-    // Leads and brass (algorithm 16 tower / algorithm 2).
-    let tower = |name: &str, fb: u8, pmd: u8, delay: u8, vol: u8, bright: u8| Patch {
-        name: name.into(),
-        group: "synth".into(),
-        algorithm: 15, // UI 16: pure FM tower into OP1
-        feedback: fb,
-        lfo_speed: 26,
-        lfo_delay: delay,
-        lfo_amd: 0,
-        lfo_pmd: pmd,
-        lfo_wave: 4,
-        volume: vol,
-        operators: [
-            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, rate1: 62, rate2: 46, rate3: 36, rate4: 46, level1: 77, level2: 61, level3: 47, level4: 29, velocity: 7, ams: 0 },
-            OperatorPatch { freq_coarse: 2, freq_fine: 0, detune: 0, waveform: 1, rate1: 64, rate2: 50, rate3: 38, rate4: 48, level1: bright, level2: 44, level3: 31, level4: 17, velocity: 5, ams: 0 },
-            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, rate1: 60, rate2: 48, rate3: 36, rate4: 46, level1: 49, level2: 35, level3: 24, level4: 13, velocity: 0, ams: 0 },
-            OperatorPatch { freq_coarse: 4, freq_fine: 0, detune: 0, waveform: 1, rate1: 58, rate2: 46, rate3: 34, rate4: 44, level1: 44, level2: 31, level3: 21, level4: 11, velocity: 0, ams: 0 },
-            OperatorPatch { freq_coarse: 2, freq_fine: 50, detune: 0, waveform: 1, rate1: 56, rate2: 44, rate3: 32, rate4: 42, level1: 41, level2: 29, level3: 19, level4: 9, velocity: 0, ams: 0 },
-            OperatorPatch { freq_coarse: 3, freq_fine: 0, detune: 0, waveform: 1, rate1: 54, rate2: 42, rate3: 30, rate4: 40, level1: 39, level2: 27, level3: 17, level4: 7, velocity: 0, ams: 0 },
-        ],
-    };
-    bank.push(tower("TOWER LEAD", 5, 6, 8, 80, 64));
-    bank.push(tower("POLY BRASS", 5, 4, 10, 78, 60));
-    bank.push(tower("FAT BRASS", 6, 5, 8, 78, 62));
-    bank.push(tower("SWEEP BRASS", 5, 10, 14, 76, 58));
-    bank.push(tower("DREAM LEAD", 4, 8, 12, 76, 54));
-    // Pulse lead and pluck bass (algorithm 2, feedback-rich).
-    bank.push(Patch {
-        name: "PULSE LEAD".into(),
-        group: "synth".into(),
-        algorithm: 1, // UI 2
-        feedback: 7,
-        lfo_speed: 24,
-        lfo_delay: 6,
-        lfo_amd: 0,
-        lfo_pmd: 5,
-        lfo_wave: 4,
-        volume: 78,
-        operators: [
-            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, rate1: 70, rate2: 50, rate3: 38, rate4: 48, level1: 75, level2: 58, level3: 44, level4: 22, velocity: 6, ams: 0 },
-            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, rate1: 72, rate2: 52, rate3: 40, rate4: 50, level1: 62, level2: 42, level3: 26, level4: 12, velocity: 5, ams: 0 },
-            silent(),
-            silent(),
-            silent(),
-            silent(),
-        ],
-    });
-    bank.push(Patch {
-        name: "FAT BASS".into(),
-        group: "synth".into(),
-        algorithm: 1, // UI 2
-        feedback: 6,
-        lfo_speed: 20,
-        lfo_delay: 0,
-        lfo_amd: 0,
-        lfo_pmd: 0,
-        lfo_wave: 4,
-        volume: 84,
-        operators: [
-            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, rate1: 80, rate2: 55, rate3: 38, rate4: 60, level1: 77, level2: 58, level3: 42, level4: 20, velocity: 6, ams: 0 },
-            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, rate1: 82, rate2: 58, rate3: 40, rate4: 62, level1: 60, level2: 40, level3: 25, level4: 11, velocity: 5, ams: 0 },
-            silent(),
-            silent(),
-            silent(),
-            silent(),
-        ],
-    });
-    bank.push(Patch {
-        name: "BASS PLUCK".into(),
-        group: "synth".into(),
-        algorithm: 1, // UI 2
-        feedback: 6,
-        lfo_speed: 22,
-        lfo_delay: 0,
-        lfo_amd: 0,
-        lfo_pmd: 2,
-        lfo_wave: 4,
-        volume: 82,
-        operators: [
-            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, rate1: 88, rate2: 52, rate3: 32, rate4: 58, level1: 76, level2: 48, level3: 28, level4: 10, velocity: 7, ams: 0 },
-            OperatorPatch { freq_coarse: 2, freq_fine: 0, detune: 0, waveform: 1, rate1: 90, rate2: 56, rate3: 34, rate4: 60, level1: 62, level2: 34, level3: 18, level4: 8, velocity: 6, ams: 0 },
-            silent(),
-            silent(),
-            silent(),
-            silent(),
-        ],
-    });
     bank.push(Patch {
         name: "BRASS STAB".into(),
         group: "synth".into(),

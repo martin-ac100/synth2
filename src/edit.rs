@@ -17,7 +17,7 @@ pub const OP_FIELDS: [(&str, i32, i32); 14] = [
     ("Level 4", 0, 99),
     ("Velocity", 0, 7),
     ("Ams · LFO", 0, 3),
-    ("Waveform", 0, 32),
+    ("Waveform", 0, 35),
 ];
 
 /// Editable LFO fields: (label, min, max).

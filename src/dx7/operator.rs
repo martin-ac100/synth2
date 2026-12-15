@@ -319,11 +319,13 @@ impl OperatorState {
     }
 }
 
-/// Waveform lookup tables: 33 waveforms x 1024 samples.
+/// Waveform lookup tables: 36 waveforms x 1024 samples.
 ///
 /// Waveform 0 is blank (silent). Waveform 1 is a pure sine — the only
 /// waveform the hardware DX7 uses. Waveforms 2..=32 are a deterministic
-/// harmonic-series extension for FM experimentation.
+/// harmonic-series extension (sine plus a few low harmonics) for FM
+/// experimentation. Waveforms 33..=35 are sharp digital timbres for the
+/// synth bank: 33 saw, 34 square, 35 pulse (25% duty).
 pub struct WaveTables {
     tables: Vec<Vec<f32>>,
     pub size: usize,
@@ -333,21 +335,21 @@ const WAVE_SIZE: usize = 1024;
 
 impl WaveTables {
     pub fn new() -> Self {
-        let mut tables = Vec::with_capacity(33);
-        for w in 0..=32u8 {
+        let mut tables = Vec::with_capacity(36);
+        for w in 0..=35u8 {
             tables.push(build_waveform(w));
         }
         Self { tables, size: WAVE_SIZE }
     }
 
-    /// Sample waveform `w` (0..=32) at phase `phase` (cycles).
+    /// Sample waveform `w` (0..=35) at phase `phase` (cycles).
     ///
     /// Truncation arithmetic instead of `fract`/`floor`: those are libm
     /// calls in debug builds and this runs per sample per operator. The
     /// float-to-int cast truncates toward zero in two instructions.
     #[inline]
     pub fn sample(&self, w: u8, phase: f32) -> f32 {
-        let w = w.min(32) as usize;
+        let w = w.min(35) as usize;
         let mut p = phase - (phase as i32) as f32;
         if p < 0.0 {
             p += 1.0;
@@ -378,7 +380,44 @@ fn build_waveform(w: u8) -> Vec<f32> {
     if w == 0 {
         return table; // blank waveform
     }
-    // Deterministic harmonic series per waveform index.
+    // Sharp digital timbres (33..=35), peak-normalized so FM levels match
+    // the sine operator. Below ~F#5 the saw/square harmonic limits stay
+    // under Nyquist; above that the topmost harmonics fold back, the
+    // classic digital-synth character.
+    match w {
+        33 => {
+            // Saw: all harmonics 1..=32 at 1/k.
+            let harmonics: Vec<(u32, f32)> = (1..=32).map(|k| (k, 1.0 / k as f32)).collect();
+            synthesize_harmonics(&mut table, &harmonics);
+            normalize_peak(&mut table);
+            return table;
+        }
+        34 => {
+            // Square: odd harmonics 1..=31 at 1/k.
+            let harmonics: Vec<(u32, f32)> = (1..=31).step_by(2).map(|k| (k, 1.0 / k as f32)).collect();
+            synthesize_harmonics(&mut table, &harmonics);
+            normalize_peak(&mut table);
+            return table;
+        }
+        35 => {
+            // Pulse, 25% duty: time-domain comparator, DC removed.
+            let duty = 0.25f32;
+            let mut mean = 0.0;
+            for (i, slot) in table.iter_mut().enumerate() {
+                let v = if (i as f32 / WAVE_SIZE as f32) < duty { 1.0 } else { -1.0 };
+                *slot = v;
+                mean += v;
+            }
+            mean /= WAVE_SIZE as f32;
+            for slot in table.iter_mut() {
+                *slot -= mean;
+            }
+            normalize_peak(&mut table);
+            return table;
+        }
+        _ => {}
+    }
+    // Deterministic harmonic series per waveform index (2..=32).
     let mut harmonics: Vec<(u32, f32)> = vec![(1, 1.0)];
     if w % 3 == 1 && w > 1 {
         harmonics.push((2, 0.25));
@@ -404,6 +443,29 @@ fn build_waveform(w: u8) -> Vec<f32> {
         *slot = v / peak;
     }
     table
+}
+
+/// Sum harmonics `a * sin(h * 2πx)` into the table (no normalization).
+fn synthesize_harmonics(table: &mut [f32], harmonics: &[(u32, f32)]) {
+    for (i, slot) in table.iter_mut().enumerate() {
+        let x = 2.0 * std::f32::consts::PI * (i as f32 / WAVE_SIZE as f32);
+        let mut v = 0.0;
+        for &(h, a) in harmonics {
+            v += a * (h as f32 * x).sin();
+        }
+        *slot = v;
+    }
+}
+
+/// Scale the table so its loudest sample is exactly 1.0 (matches the sine
+/// operator's peak, keeping FM modulation depths comparable).
+fn normalize_peak(table: &mut [f32]) {
+    let peak = table.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+    if peak > 0.0 {
+        for v in table.iter_mut() {
+            *v /= peak;
+        }
+    }
 }
 
 /// LFO waveform sample, `phase` in cycles.
@@ -689,6 +751,78 @@ mod tests {
         assert!(wt.sample(1, 0.75) < -0.9);
         // waveform 1 is a pure sine (no harmonic content):
         assert!((wt.sample(1, 1.0 / 3.0) - (2.0 * std::f32::consts::PI / 3.0).sin()).abs() < 0.01);
+    }
+
+    #[test]
+    fn saw_table_shape() {
+        let wt = WaveTables::new();
+        // Odd about the cycle start: s(1 - p) = -s(p) (exact for a sum of
+        // sine harmonics on the uniform grid).
+        for i in 0..1024 {
+            let p = i as f32 / 1024.0;
+            let a = wt.sample(33, p);
+            let b = wt.sample(33, 1.0 - p);
+            let neg = -b;
+            assert!((a + b).abs() < 1e-4, "saw not odd-symmetric at {p}: {a} vs {neg}");
+        }
+        // Peak-normalized like the sine operator.
+        let peak = (0..1024)
+            .map(|i| wt.sample(33, i as f32 / 1024.0).abs())
+            .fold(0.0f32, |m, v| m.max(v));
+        assert!((peak - 1.0).abs() < 1e-3, "saw peak {peak}");
+        // Richer than every 5-harmonic extension (2..=32).
+        for w in 2..=32u8 {
+            let differs = (0..128).any(|i| {
+                let p = i as f32 / 128.0;
+                (wt.sample(33, p) - wt.sample(w, p)).abs() > 1e-3
+            });
+            assert!(differs, "saw indistinguishable from extension {w}");
+        }
+    }
+
+    #[test]
+    fn square_table_shape() {
+        let wt = WaveTables::new();
+        // Flat tops: positive through the first half, negative through the
+        // second (Gibbs-normalized values sit near ±0.9 at the centres).
+        assert!(wt.sample(34, 0.25) > 0.75, "square top: {}", wt.sample(34, 0.25));
+        assert!(wt.sample(34, 0.75) < -0.75, "square bottom: {}", wt.sample(34, 0.75));
+        // Half-wave symmetry (odd harmonics only): s(p + 0.5) = -s(p).
+        for i in 0..512 {
+            let p = i as f32 / 1024.0;
+            let a = wt.sample(34, p);
+            let b = wt.sample(34, p + 0.5);
+            assert!((a + b).abs() < 1e-4, "square not half-wave symmetric at {p}");
+        }
+        // No even-harmonic content: projection onto sin(2x) is zero.
+        let mut c2 = 0.0;
+        for i in 0..1024 {
+            let p = i as f32 / 1024.0;
+            c2 += wt.sample(34, p) * (2.0 * 2.0 * std::f32::consts::PI * p).sin();
+        }
+        assert!(c2.abs() < 0.05, "square has even-harmonic content: {c2}");
+        // Distinct from the saw.
+        let differs = (0..128).any(|i| {
+            let p = i as f32 / 128.0;
+            (wt.sample(34, p) - wt.sample(33, p)).abs() > 1e-3
+        });
+        assert!(differs, "square identical to saw");
+    }
+
+    #[test]
+    fn pulse_table_shape() {
+        let wt = WaveTables::new();
+        // 25% duty: high through the first quarter, low (but not deep —
+        // DC removal leaves an asymmetric ±) for the rest.
+        assert!(wt.sample(35, 0.1) > 0.9, "pulse high: {}", wt.sample(35, 0.1));
+        let low = wt.sample(35, 0.6);
+        assert!(low < -0.25 && low > -0.5, "pulse low out of range: {low}");
+        // DC-free: the cycle mean is zero.
+        let mut mean = 0.0;
+        for i in 0..1024 {
+            mean += wt.sample(35, i as f32 / 1024.0);
+        }
+        assert!(mean.abs() < 0.01, "pulse has DC offset: {mean}");
     }
 
     #[test]

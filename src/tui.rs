@@ -60,23 +60,23 @@ fn panel(title: &str) -> Block<'_> {
         )]))
 }
 
-/// Display name of a waveform index (0..=32).
+/// Display name of a waveform index (0..=35).
 ///
 /// Waveform 0 is blank and 1 is the pure sine; 2..=32 are sine variants
 /// with deterministic harmonic colouring (see `build_waveform` in
-/// dx7/operator.rs). The names stay honest about that instead of claiming
-/// saw/square/triangle shapes the tables do not contain.
+/// dx7/operator.rs); 33..=35 are the sharp digital tables: saw, square
+/// and pulse (25%). The names stay honest about what each table contains.
 pub fn waveform_name_of(w: u8) -> &'static str {
-    const NAMES: [&str; 33] = [
+    const NAMES: [&str; 36] = [
         "blank", "sine",
         "sine+2", "sine+3", "sine+4", "sine+5", "sine+6", "sine+7",
         "sine+8", "sine+9", "sine+10", "sine+11", "sine+12", "sine+13",
         "sine+14", "sine+15", "sine+16", "sine+17", "sine+18", "sine+19",
         "sine+20", "sine+21", "sine+22", "sine+23", "sine+24", "sine+25",
         "sine+26", "sine+27", "sine+28", "sine+29", "sine+30", "sine+31",
-        "sine+32",
+        "sine+32", "saw", "square", "pulse",
     ];
-    NAMES[w.min(32) as usize]
+    NAMES[w.min(35) as usize]
 }
 
 /// Display name for the operator envelope tail — small 4-segment sparkline.
@@ -1207,14 +1207,17 @@ mod tests {
 
     #[test]
     fn waveform_names_cover_every_index() {
-        // Every waveform index 0..=32 must have a distinct, non-empty name
+        // Every waveform index 0..=35 must have a distinct, non-empty name
         // (the TUI shows these; a "?" or duplicate would hide a bug).
         let mut seen = std::collections::HashSet::new();
-        for w in 0..=32u8 {
+        for w in 0..=35u8 {
             let name = waveform_name_of(w);
             assert!(!name.is_empty() && name != "?", "wave {w} has no name");
             assert!(seen.insert(name), "wave {w} name '{name}' collides");
         }
+        assert_eq!(waveform_name_of(33), "saw");
+        assert_eq!(waveform_name_of(34), "square");
+        assert_eq!(waveform_name_of(35), "pulse");
     }
 
     #[test]

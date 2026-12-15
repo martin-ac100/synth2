@@ -27,7 +27,7 @@
       "waveform": 1
     },
     {
-      "freq_coarse": 5,
+      "freq_coarse": 7,
       "freq_fine": 0,
       "detune": 0,
       "rate1": 92,
@@ -40,7 +40,7 @@
       "level4": 7,
       "velocity": 7,
       "ams": 0,
-      "waveform": 1
+      "waveform": 34
     },
     {
       "freq_coarse": 1,

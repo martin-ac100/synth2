@@ -5,7 +5,7 @@
   "feedback": 2,
   "lfo_speed": 50,
   "lfo_delay": 0,
-  "lfo_amd": 0,
+  "lfo_amd": 18,
   "lfo_pmd": 0,
   "lfo_wave": 4,
   "volume": 70,
@@ -23,7 +23,7 @@
       "level3": 25,
       "level4": 18,
       "velocity": 2,
-      "ams": 0,
+      "ams": 2,
       "waveform": 1
     },
     {
@@ -71,7 +71,7 @@
       "level3": 25,
       "level4": 14,
       "velocity": 0,
-      "ams": 0,
+      "ams": 2,
       "waveform": 1
     },
     {
@@ -87,7 +87,7 @@
       "level3": 25,
       "level4": 13,
       "velocity": 0,
-      "ams": 0,
+      "ams": 2,
       "waveform": 1
     },
     {

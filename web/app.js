@@ -11,18 +11,12 @@ const OP_FIELDS = [
   ["Freq Coarse", 0, 31], ["Freq Fine", 0, 99], ["Detune", -7, 7],
   ["Rate 1 · A", 0, 99], ["Rate 2 · D", 0, 99], ["Rate 3 · S", 0, 99], ["Rate 4 · R", 0, 99],
   ["Level 1", 0, 99], ["Level 2", 0, 99], ["Level 3", 0, 99], ["Level 4", 0, 99],
-  ["Velocity", 0, 7], ["Ams · LFO", 0, 3], ["Waveform", 0, 32],
+  ["Velocity", 0, 7], ["Ams · LFO", 0, 3], ["Waveform", 0, 35],
 ];
 const LFO_FIELDS = [
   ["Speed", 0, 99], ["Delay", 0, 99], ["Amd", 0, 99], ["Pmd", 0, 99], ["Wave", 0, 5],
 ];
 const LFO_WAVE_NAMES = ["tri", "saw↓", "saw↑", "sqr", "sine", "S&H"];
-const WAVE_NAMES = [
-  "saw↓", "sine", "saw↑", "sqr", "saw", "tri", "tri↓", "sq↓",
-  "tri up", "sine²", "sine³", "sine⁴", "sine⁵", "sine⁶", "sine⁷", "sine⁸",
-  "sine⁹", "sine¹⁰", "sine¹¹", "sine¹²", "sine¹³", "sine¹⁴", "sine¹⁵", "sine¹⁶",
-  "sine¹⁷", "sine¹⁸", "sine¹⁹", "sine²⁰", "sine²¹", "sine²²", "sine²³", "sine²⁴", "sine²⁵",
-];
 /* The 32 DX7 algorithms: bit i (0-based) = operator i+1 is a carrier.
  * Also the feedback source operator per algorithm (0-based index).
  * Values mirror src/dx7/algorithm.rs (authoritative). */
