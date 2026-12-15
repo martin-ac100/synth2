@@ -56,8 +56,8 @@
     },
     {
       "freq_coarse": 2,
-      "freq_fine": 37,
-      "detune": 0,
+      "freq_fine": 0,
+      "detune": 3,
       "rate1": 86,
       "rate2": 50,
       "rate3": 28,
@@ -77,9 +77,9 @@
       "kls_right_curve": 0
     },
     {
-      "freq_coarse": 3,
-      "freq_fine": 90,
-      "detune": 0,
+      "freq_coarse": 4,
+      "freq_fine": 0,
+      "detune": -2,
       "rate1": 88,
       "rate2": 48,
       "rate3": 26,
@@ -100,7 +100,7 @@
     },
     {
       "freq_coarse": 1,
-      "freq_fine": 41,
+      "freq_fine": 0,
       "detune": -3,
       "rate1": 90,
       "rate2": 46,
