@@ -59,6 +59,31 @@ pub struct OperatorPatch {
     /// harmonic-series extension; 33 = saw, 34 = square, 35 = pulse 25% —
     /// extensions the hardware DX7 does not have).
     pub waveform: u8,
+    /// Keyboard Rate Scaling 0..=7 (0 = off; higher notes get faster
+    /// envelope segments — DX7 `rate_scaling`). `#[serde(default)]` so
+    /// patches saved before this field existed load with neutral 0.
+    #[serde(default)]
+    pub rate_scaling: u8,
+    /// Keyboard Level Scaling breakpoint 0..=99 (dexed patch byte). The
+    /// scaling hinge sits at MIDI note = breakpoint + 17 (byte 43 = C4/
+    /// MIDI 60), with a three-semitone dead zone centred on the hinge.
+    #[serde(default)]
+    pub kls_breakpoint: u8,
+    /// KLS depth below the breakpoint 0..=99.
+    #[serde(default)]
+    pub kls_left_depth: u8,
+    /// KLS depth above the breakpoint 0..=99.
+    #[serde(default)]
+    pub kls_right_depth: u8,
+    /// KLS curve below the breakpoint 0..=3 (0 = -LIN, 1 = -EXP,
+    /// 2 = +EXP, 3 = +LIN; -curves attenuate away from the hinge,
+    /// +curves boost).
+    #[serde(default)]
+    pub kls_left_curve: u8,
+    /// KLS curve above the breakpoint 0..=3 (0 = -LIN, 1 = -EXP,
+    /// 2 = +EXP, 3 = +LIN).
+    #[serde(default)]
+    pub kls_right_curve: u8,
 }
 
 impl Default for OperatorPatch {
@@ -75,6 +100,12 @@ impl Default for OperatorPatch {
             level1: 69, level2: 54, level3: 39, level4: 29,
             velocity: 0,
             ams: 0,
+            rate_scaling: 0,
+            kls_breakpoint: 0,
+            kls_left_depth: 0,
+            kls_right_depth: 0,
+            kls_left_curve: 0,
+            kls_right_curve: 0,
         }
     }
 }
@@ -199,6 +230,12 @@ impl Patch {
             op.velocity = op.velocity.min(7);
             op.ams = op.ams.min(3);
             op.waveform = op.waveform.min(35);
+            op.rate_scaling = op.rate_scaling.min(7);
+            op.kls_breakpoint = op.kls_breakpoint.min(99);
+            op.kls_left_depth = op.kls_left_depth.min(99);
+            op.kls_right_depth = op.kls_right_depth.min(99);
+            op.kls_left_curve = op.kls_left_curve.min(3);
+            op.kls_right_curve = op.kls_right_curve.min(3);
         }
     }
 }
@@ -223,15 +260,15 @@ pub static PRESETS: LazyLock<Vec<Patch>> = LazyLock::new(|| vec![
         volume: 80,
         operators: [
             // OP1 carrier (ratio 1.0)
-            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, rate1: 72, rate2: 48, rate3: 32, rate4: 52, level1: 71, level2: 54, level3: 37, level4: 14, velocity: 5, ams: 0 },
+            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, rate1: 72, rate2: 48, rate3: 32, rate4: 52, level1: 71, level2: 54, level3: 37, level4: 14, velocity: 5, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
             // OP2 modulator (ratio 3.5), feedback operator
-            OperatorPatch { freq_coarse: 3, freq_fine: 50, detune: 0, waveform: 1, rate1: 76, rate2: 62, rate3: 48, rate4: 56, level1: 57, level2: 37, level3: 23, level4: 9, velocity: 4, ams: 0 },
+            OperatorPatch { freq_coarse: 3, freq_fine: 50, detune: 0, waveform: 1, rate1: 76, rate2: 62, rate3: 48, rate4: 56, level1: 57, level2: 37, level3: 23, level4: 9, velocity: 4, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
             // OP3 carrier: quiet high sparkle
-            OperatorPatch { freq_coarse: 7, freq_fine: 0, detune: 0, waveform: 1, rate1: 80, rate2: 70, rate3: 50, rate4: 60, level1: 39, level2: 19, level3: 9, level4: 4, velocity: 0, ams: 0 },
+            OperatorPatch { freq_coarse: 7, freq_fine: 0, detune: 0, waveform: 1, rate1: 80, rate2: 70, rate3: 50, rate4: 60, level1: 39, level2: 19, level3: 9, level4: 4, velocity: 0, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
             // OP4..OP6 silent
-            OperatorPatch { freq_coarse: 0, freq_fine: 0, detune: 0, waveform: 1, rate1: 60, rate2: 30, rate3: 30, rate4: 30, level1: 0, level2: 0, level3: 0, level4: 0, velocity: 0, ams: 0 },
-            OperatorPatch { freq_coarse: 0, freq_fine: 0, detune: 0, waveform: 1, rate1: 60, rate2: 30, rate3: 30, rate4: 30, level1: 0, level2: 0, level3: 0, level4: 0, velocity: 0, ams: 0 },
-            OperatorPatch { freq_coarse: 0, freq_fine: 0, detune: 0, waveform: 1, rate1: 60, rate2: 30, rate3: 30, rate4: 30, level1: 0, level2: 0, level3: 0, level4: 0, velocity: 0, ams: 0 },
+            OperatorPatch { freq_coarse: 0, freq_fine: 0, detune: 0, waveform: 1, rate1: 60, rate2: 30, rate3: 30, rate4: 30, level1: 0, level2: 0, level3: 0, level4: 0, velocity: 0, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
+            OperatorPatch { freq_coarse: 0, freq_fine: 0, detune: 0, waveform: 1, rate1: 60, rate2: 30, rate3: 30, rate4: 30, level1: 0, level2: 0, level3: 0, level4: 0, velocity: 0, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
+            OperatorPatch { freq_coarse: 0, freq_fine: 0, detune: 0, waveform: 1, rate1: 60, rate2: 30, rate3: 30, rate4: 30, level1: 0, level2: 0, level3: 0, level4: 0, velocity: 0, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
         ],
     },
     Patch {
@@ -247,13 +284,13 @@ pub static PRESETS: LazyLock<Vec<Patch>> = LazyLock::new(|| vec![
         volume: 84,
         operators: [
             // OP1 carrier (ratio 1.0)
-            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, rate1: 85, rate2: 60, rate3: 40, rate4: 65, level1: 77, level2: 59, level3: 41, level4: 21, velocity: 6, ams: 0 },
+            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, rate1: 85, rate2: 60, rate3: 40, rate4: 65, level1: 77, level2: 59, level3: 41, level4: 21, velocity: 6, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
             // OP2 modulator (ratio 1.0) with feedback: square-ish bass
-            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, rate1: 85, rate2: 65, rate3: 45, rate4: 62, level1: 59, level2: 39, level3: 24, level4: 11, velocity: 5, ams: 0 },
-            OperatorPatch { freq_coarse: 0, freq_fine: 0, detune: 0, waveform: 1, rate1: 60, rate2: 30, rate3: 30, rate4: 30, level1: 0, level2: 0, level3: 0, level4: 0, velocity: 0, ams: 0 },
-            OperatorPatch { freq_coarse: 0, freq_fine: 0, detune: 0, waveform: 1, rate1: 60, rate2: 30, rate3: 30, rate4: 30, level1: 0, level2: 0, level3: 0, level4: 0, velocity: 0, ams: 0 },
-            OperatorPatch { freq_coarse: 0, freq_fine: 0, detune: 0, waveform: 1, rate1: 60, rate2: 30, rate3: 30, rate4: 30, level1: 0, level2: 0, level3: 0, level4: 0, velocity: 0, ams: 0 },
-            OperatorPatch { freq_coarse: 0, freq_fine: 0, detune: 0, waveform: 1, rate1: 60, rate2: 30, rate3: 30, rate4: 30, level1: 0, level2: 0, level3: 0, level4: 0, velocity: 0, ams: 0 },
+            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, rate1: 85, rate2: 65, rate3: 45, rate4: 62, level1: 59, level2: 39, level3: 24, level4: 11, velocity: 5, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
+            OperatorPatch { freq_coarse: 0, freq_fine: 0, detune: 0, waveform: 1, rate1: 60, rate2: 30, rate3: 30, rate4: 30, level1: 0, level2: 0, level3: 0, level4: 0, velocity: 0, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
+            OperatorPatch { freq_coarse: 0, freq_fine: 0, detune: 0, waveform: 1, rate1: 60, rate2: 30, rate3: 30, rate4: 30, level1: 0, level2: 0, level3: 0, level4: 0, velocity: 0, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
+            OperatorPatch { freq_coarse: 0, freq_fine: 0, detune: 0, waveform: 1, rate1: 60, rate2: 30, rate3: 30, rate4: 30, level1: 0, level2: 0, level3: 0, level4: 0, velocity: 0, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
+            OperatorPatch { freq_coarse: 0, freq_fine: 0, detune: 0, waveform: 1, rate1: 60, rate2: 30, rate3: 30, rate4: 30, level1: 0, level2: 0, level3: 0, level4: 0, velocity: 0, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
         ],
     },
     Patch {
@@ -269,17 +306,17 @@ pub static PRESETS: LazyLock<Vec<Patch>> = LazyLock::new(|| vec![
         volume: 72,
         operators: [
             // OP1 carrier, slow attack
-            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, rate1: 35, rate2: 30, rate3: 25, rate4: 30, level1: 74, level2: 59, level3: 44, level4: 27, velocity: 2, ams: 1 },
+            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, rate1: 35, rate2: 30, rate3: 25, rate4: 30, level1: 74, level2: 59, level3: 44, level4: 27, velocity: 2, ams: 1, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
             // OP2 modulator (ratio 1.0)
-            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 3, waveform: 1, rate1: 35, rate2: 30, rate3: 25, rate4: 30, level1: 51, level2: 37, level3: 25, level4: 13, velocity: 0, ams: 1 },
+            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 3, waveform: 1, rate1: 35, rate2: 30, rate3: 25, rate4: 30, level1: 51, level2: 37, level3: 25, level4: 13, velocity: 0, ams: 1, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
             // OP3 sub-oscillator (ratio 0.5)
-            OperatorPatch { freq_coarse: 0, freq_fine: 50, detune: -3, waveform: 1, rate1: 35, rate2: 32, rate3: 26, rate4: 32, level1: 44, level2: 29, level3: 19, level4: 9, velocity: 0, ams: 0 },
+            OperatorPatch { freq_coarse: 0, freq_fine: 50, detune: -3, waveform: 1, rate1: 35, rate2: 32, rate3: 26, rate4: 32, level1: 44, level2: 29, level3: 19, level4: 9, velocity: 0, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
             // OP4 carrier (ratio 2.0), quiet
-            OperatorPatch { freq_coarse: 2, freq_fine: 0, detune: 0, waveform: 1, rate1: 38, rate2: 32, rate3: 26, rate4: 32, level1: 54, level2: 39, level3: 27, level4: 14, velocity: 0, ams: 1 },
+            OperatorPatch { freq_coarse: 2, freq_fine: 0, detune: 0, waveform: 1, rate1: 38, rate2: 32, rate3: 26, rate4: 32, level1: 54, level2: 39, level3: 27, level4: 14, velocity: 0, ams: 1, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
             // OP5 carrier (ratio 2.0), quiet
-            OperatorPatch { freq_coarse: 2, freq_fine: 0, detune: 4, waveform: 1, rate1: 38, rate2: 32, rate3: 26, rate4: 32, level1: 51, level2: 37, level3: 25, level4: 13, velocity: 0, ams: 1 },
+            OperatorPatch { freq_coarse: 2, freq_fine: 0, detune: 4, waveform: 1, rate1: 38, rate2: 32, rate3: 26, rate4: 32, level1: 51, level2: 37, level3: 25, level4: 13, velocity: 0, ams: 1, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
             // OP6 modulator (ratio 4.0), feedback operator
-            OperatorPatch { freq_coarse: 4, freq_fine: 0, detune: 0, waveform: 1, rate1: 36, rate2: 32, rate3: 26, rate4: 32, level1: 49, level2: 34, level3: 23, level4: 11, velocity: 0, ams: 0 },
+            OperatorPatch { freq_coarse: 4, freq_fine: 0, detune: 0, waveform: 1, rate1: 36, rate2: 32, rate3: 26, rate4: 32, level1: 49, level2: 34, level3: 23, level4: 11, velocity: 0, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
         ],
     },
     Patch {
@@ -294,12 +331,12 @@ pub static PRESETS: LazyLock<Vec<Patch>> = LazyLock::new(|| vec![
         lfo_wave: 4,
         volume: 82,
         operators: [
-            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, rate1: 60, rate2: 45, rate3: 35, rate4: 45, level1: 77, level2: 61, level3: 47, level4: 29, velocity: 7, ams: 0 },
-            OperatorPatch { freq_coarse: 2, freq_fine: 0, detune: 0, waveform: 1, rate1: 62, rate2: 50, rate3: 38, rate4: 48, level1: 61, level2: 44, level3: 31, level4: 17, velocity: 5, ams: 0 },
-            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, rate1: 60, rate2: 48, rate3: 36, rate4: 46, level1: 49, level2: 35, level3: 24, level4: 13, velocity: 0, ams: 0 },
-            OperatorPatch { freq_coarse: 4, freq_fine: 0, detune: 0, waveform: 1, rate1: 58, rate2: 46, rate3: 34, rate4: 44, level1: 44, level2: 31, level3: 21, level4: 11, velocity: 0, ams: 0 },
-            OperatorPatch { freq_coarse: 2, freq_fine: 50, detune: 0, waveform: 1, rate1: 56, rate2: 44, rate3: 32, rate4: 42, level1: 41, level2: 29, level3: 19, level4: 9, velocity: 0, ams: 0 },
-            OperatorPatch { freq_coarse: 3, freq_fine: 0, detune: 0, waveform: 1, rate1: 54, rate2: 42, rate3: 30, rate4: 40, level1: 39, level2: 27, level3: 17, level4: 7, velocity: 0, ams: 0 },
+            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, rate1: 60, rate2: 45, rate3: 35, rate4: 45, level1: 77, level2: 61, level3: 47, level4: 29, velocity: 7, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
+            OperatorPatch { freq_coarse: 2, freq_fine: 0, detune: 0, waveform: 1, rate1: 62, rate2: 50, rate3: 38, rate4: 48, level1: 61, level2: 44, level3: 31, level4: 17, velocity: 5, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
+            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, rate1: 60, rate2: 48, rate3: 36, rate4: 46, level1: 49, level2: 35, level3: 24, level4: 13, velocity: 0, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
+            OperatorPatch { freq_coarse: 4, freq_fine: 0, detune: 0, waveform: 1, rate1: 58, rate2: 46, rate3: 34, rate4: 44, level1: 44, level2: 31, level3: 21, level4: 11, velocity: 0, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
+            OperatorPatch { freq_coarse: 2, freq_fine: 50, detune: 0, waveform: 1, rate1: 56, rate2: 44, rate3: 32, rate4: 42, level1: 41, level2: 29, level3: 19, level4: 9, velocity: 0, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
+            OperatorPatch { freq_coarse: 3, freq_fine: 0, detune: 0, waveform: 1, rate1: 54, rate2: 42, rate3: 30, rate4: 40, level1: 39, level2: 27, level3: 17, level4: 7, velocity: 0, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
         ],
     },
     Patch {
@@ -314,12 +351,12 @@ pub static PRESETS: LazyLock<Vec<Patch>> = LazyLock::new(|| vec![
         lfo_wave: 4,
         volume: 78,
         operators: [
-            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, rate1: 90, rate2: 50, rate3: 30, rate4: 45, level1: 74, level2: 54, level3: 34, level4: 14, velocity: 6, ams: 0 },
-            OperatorPatch { freq_coarse: 5, freq_fine: 0, detune: 0, waveform: 1, rate1: 92, rate2: 65, rate3: 45, rate4: 55, level1: 59, level2: 39, level3: 24, level4: 11, velocity: 4, ams: 0 },
-            OperatorPatch { freq_coarse: 7, freq_fine: 0, detune: 0, waveform: 1, rate1: 88, rate2: 60, rate3: 40, rate4: 50, level1: 44, level2: 24, level3: 13, level4: 5, velocity: 0, ams: 0 },
-            OperatorPatch { freq_coarse: 9, freq_fine: 0, detune: 0, waveform: 1, rate1: 86, rate2: 58, rate3: 38, rate4: 48, level1: 41, level2: 21, level3: 11, level4: 4, velocity: 0, ams: 0 },
-            OperatorPatch { freq_coarse: 11, freq_fine: 0, detune: 0, waveform: 1, rate1: 84, rate2: 56, rate3: 36, rate4: 46, level1: 39, level2: 19, level3: 9, level4: 3, velocity: 0, ams: 0 },
-            OperatorPatch { freq_coarse: 8, freq_fine: 0, detune: 0, waveform: 1, rate1: 90, rate2: 62, rate3: 42, rate4: 52, level1: 47, level2: 29, level3: 17, level4: 7, velocity: 0, ams: 0 },
+            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, rate1: 90, rate2: 50, rate3: 30, rate4: 45, level1: 74, level2: 54, level3: 34, level4: 14, velocity: 6, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
+            OperatorPatch { freq_coarse: 5, freq_fine: 0, detune: 0, waveform: 1, rate1: 92, rate2: 65, rate3: 45, rate4: 55, level1: 59, level2: 39, level3: 24, level4: 11, velocity: 4, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
+            OperatorPatch { freq_coarse: 7, freq_fine: 0, detune: 0, waveform: 1, rate1: 88, rate2: 60, rate3: 40, rate4: 50, level1: 44, level2: 24, level3: 13, level4: 5, velocity: 0, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
+            OperatorPatch { freq_coarse: 9, freq_fine: 0, detune: 0, waveform: 1, rate1: 86, rate2: 58, rate3: 38, rate4: 48, level1: 41, level2: 21, level3: 11, level4: 4, velocity: 0, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
+            OperatorPatch { freq_coarse: 11, freq_fine: 0, detune: 0, waveform: 1, rate1: 84, rate2: 56, rate3: 36, rate4: 46, level1: 39, level2: 19, level3: 9, level4: 3, velocity: 0, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
+            OperatorPatch { freq_coarse: 8, freq_fine: 0, detune: 0, waveform: 1, rate1: 90, rate2: 62, rate3: 42, rate4: 52, level1: 47, level2: 29, level3: 17, level4: 7, velocity: 0, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
         ],
     },
     Patch {
@@ -340,17 +377,17 @@ pub static PRESETS: LazyLock<Vec<Patch>> = LazyLock::new(|| vec![
         volume: 70,
         operators: [
             // OP1: 16' sub-octave (ratio 0.5) — cathedral weight
-            OperatorPatch { freq_coarse: 0, freq_fine: 0, detune: 0, waveform: 1, rate1: 82, rate2: 30, rate3: 30, rate4: 58, level1: 71, level2: 71, level3: 71, level4: 0, velocity: 3, ams: 0 },
+            OperatorPatch { freq_coarse: 0, freq_fine: 0, detune: 0, waveform: 1, rate1: 82, rate2: 30, rate3: 30, rate4: 58, level1: 71, level2: 71, level3: 71, level4: 0, velocity: 3, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
             // OP2: 8' fundamental (ratio 1.0) — the loudest drawbar
-            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, rate1: 84, rate2: 30, rate3: 30, rate4: 60, level1: 77, level2: 77, level3: 77, level4: 0, velocity: 4, ams: 0 },
+            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, rate1: 84, rate2: 30, rate3: 30, rate4: 60, level1: 77, level2: 77, level3: 77, level4: 0, velocity: 4, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
             // OP3: 4' (ratio 2.0), slightly detuned for chorus
-            OperatorPatch { freq_coarse: 2, freq_fine: 0, detune: 1, waveform: 1, rate1: 80, rate2: 30, rate3: 30, rate4: 58, level1: 63, level2: 63, level3: 63, level4: 0, velocity: 2, ams: 0 },
+            OperatorPatch { freq_coarse: 2, freq_fine: 0, detune: 1, waveform: 1, rate1: 80, rate2: 30, rate3: 30, rate4: 58, level1: 63, level2: 63, level3: 63, level4: 0, velocity: 2, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
             // OP4: 2 2/3' (ratio 3.0)
-            OperatorPatch { freq_coarse: 3, freq_fine: 0, detune: -1, waveform: 1, rate1: 78, rate2: 30, rate3: 30, rate4: 56, level1: 53, level2: 53, level3: 53, level4: 0, velocity: 0, ams: 0 },
+            OperatorPatch { freq_coarse: 3, freq_fine: 0, detune: -1, waveform: 1, rate1: 78, rate2: 30, rate3: 30, rate4: 56, level1: 53, level2: 53, level3: 53, level4: 0, velocity: 0, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
             // OP5: 2' (ratio 4.0)
-            OperatorPatch { freq_coarse: 4, freq_fine: 0, detune: 0, waveform: 1, rate1: 76, rate2: 30, rate3: 30, rate4: 56, level1: 43, level2: 43, level3: 43, level4: 0, velocity: 0, ams: 0 },
+            OperatorPatch { freq_coarse: 4, freq_fine: 0, detune: 0, waveform: 1, rate1: 76, rate2: 30, rate3: 30, rate4: 56, level1: 43, level2: 43, level3: 43, level4: 0, velocity: 0, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
             // OP6: silent (the routing's modulator/feedback operator)
-            OperatorPatch { freq_coarse: 0, freq_fine: 0, detune: 0, waveform: 1, rate1: 30, rate2: 30, rate3: 30, rate4: 30, level1: 0, level2: 0, level3: 0, level4: 0, velocity: 0, ams: 0 },
+            OperatorPatch { freq_coarse: 0, freq_fine: 0, detune: 0, waveform: 1, rate1: 30, rate2: 30, rate3: 30, rate4: 30, level1: 0, level2: 0, level3: 0, level4: 0, velocity: 0, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
         ],
     },
     Patch {
@@ -372,17 +409,17 @@ pub static PRESETS: LazyLock<Vec<Patch>> = LazyLock::new(|| vec![
         volume: 71,
         operators: [
             // OP1 carrier 1x: the body
-            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, rate1: 78, rate2: 52, rate3: 40, rate4: 46, level1: 79, level2: 61, level3: 55, level4: 0, velocity: 6, ams: 0 },
+            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, rate1: 78, rate2: 52, rate3: 40, rate4: 46, level1: 79, level2: 61, level3: 55, level4: 0, velocity: 6, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
             // OP2 modulator 2x: brightness — harder hits get brighter
-            OperatorPatch { freq_coarse: 2, freq_fine: 0, detune: 0, waveform: 1, rate1: 80, rate2: 54, rate3: 42, rate4: 48, level1: 65, level2: 51, level3: 45, level4: 0, velocity: 7, ams: 0 },
+            OperatorPatch { freq_coarse: 2, freq_fine: 0, detune: 0, waveform: 1, rate1: 80, rate2: 54, rate3: 42, rate4: 48, level1: 65, level2: 51, level3: 45, level4: 0, velocity: 7, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
             // OP3 carrier 2x: sparkle
-            OperatorPatch { freq_coarse: 2, freq_fine: 0, detune: 0, waveform: 1, rate1: 76, rate2: 50, rate3: 40, rate4: 45, level1: 57, level2: 45, level3: 39, level4: 0, velocity: 3, ams: 0 },
+            OperatorPatch { freq_coarse: 2, freq_fine: 0, detune: 0, waveform: 1, rate1: 76, rate2: 50, rate3: 40, rate4: 45, level1: 57, level2: 45, level3: 39, level4: 0, velocity: 3, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
             // OP4 carrier 3x: section sheen
-            OperatorPatch { freq_coarse: 3, freq_fine: 0, detune: 0, waveform: 1, rate1: 74, rate2: 48, rate3: 38, rate4: 44, level1: 47, level2: 41, level3: 35, level4: 0, velocity: 0, ams: 0 },
+            OperatorPatch { freq_coarse: 3, freq_fine: 0, detune: 0, waveform: 1, rate1: 74, rate2: 48, rate3: 38, rate4: 44, level1: 47, level2: 41, level3: 35, level4: 0, velocity: 0, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
             // OP5 carrier 1x, slightly flat: unison thickener
-            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: -3, waveform: 1, rate1: 78, rate2: 52, rate3: 40, rate4: 46, level1: 51, level2: 43, level3: 37, level4: 0, velocity: 4, ams: 0 },
+            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: -3, waveform: 1, rate1: 78, rate2: 52, rate3: 40, rate4: 46, level1: 51, level2: 43, level3: 37, level4: 0, velocity: 4, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
             // OP6 feedback modulator 1x: reed harmonics into OP3/OP4/OP5
-            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, rate1: 78, rate2: 52, rate3: 40, rate4: 46, level1: 61, level2: 49, level3: 43, level4: 0, velocity: 0, ams: 0 },
+            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, rate1: 78, rate2: 52, rate3: 40, rate4: 46, level1: 61, level2: 49, level3: 43, level4: 0, velocity: 0, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
         ],
     },
 ]);

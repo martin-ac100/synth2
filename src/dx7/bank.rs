@@ -79,11 +79,11 @@ fn build_piano(s: &PianoSpec) -> Patch {
         volume: s.vol,
         operators: [
             // OP1 carrier: fundamental, velocity-driven brightness
-            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, rate1: s.att, rate2: dec, rate3: dec.saturating_sub(24).max(20), rate4: dec.saturating_sub(14).max(22), level1: 74, level2: 52, level3: 36, level4: 12, velocity: s.kvs, ams: 0 },
+            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, rate1: s.att, rate2: dec, rate3: dec.saturating_sub(24).max(20), rate4: dec.saturating_sub(14).max(22), level1: 74, level2: 52, level3: 36, level4: 12, velocity: s.kvs, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
             // OP2 modulator (tine ratio) with feedback: the hammer transient
-            OperatorPatch { freq_coarse: s.mod_c, freq_fine: s.mod_f, detune: 0, waveform: 1, rate1: s.att.saturating_add(4).min(95), rate2: dec.saturating_add(6).min(95), rate3: dec.saturating_sub(18).max(16), rate4: dec.saturating_sub(10).max(18), level1: s.mod_l, level2: 40, level3: 24, level4: 8, velocity: s.kvs.saturating_add(1).min(7), ams: 0 },
+            OperatorPatch { freq_coarse: s.mod_c, freq_fine: s.mod_f, detune: 0, waveform: 1, rate1: s.att.saturating_add(4).min(95), rate2: dec.saturating_add(6).min(95), rate3: dec.saturating_sub(18).max(16), rate4: dec.saturating_sub(10).max(18), level1: s.mod_l, level2: 40, level3: 24, level4: 8, velocity: s.kvs.saturating_add(1).min(7), ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
             // OP3 sparkle carrier, slightly detuned for width
-            OperatorPatch { freq_coarse: s.spk_c, freq_fine: 0, detune: 2, waveform: 1, rate1: s.att.saturating_add(6).min(97), rate2: dec.saturating_sub(10).max(22), rate3: dec.saturating_sub(26).max(18), rate4: dec.saturating_sub(18).max(20), level1: s.spk_l, level2: 22, level3: 10, level4: 4, velocity: 0, ams: 0 },
+            OperatorPatch { freq_coarse: s.spk_c, freq_fine: 0, detune: 2, waveform: 1, rate1: s.att.saturating_add(6).min(97), rate2: dec.saturating_sub(10).max(22), rate3: dec.saturating_sub(26).max(18), rate4: dec.saturating_sub(18).max(20), level1: s.spk_l, level2: 22, level3: 10, level4: 4, velocity: 0, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
             silent(),
             silent(),
             silent(),
@@ -161,9 +161,9 @@ fn build_ep(s: &EpSpec) -> Patch {
         volume: s.vol,
         operators: [
             // OP1 carrier with tremolo sensitivity
-            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, rate1: s.att, rate2: dec, rate3: dec.saturating_sub(22).max(18), rate4: dec.saturating_sub(12).max(20), level1: 72, level2: 50, level3: 34, level4: 11, velocity: s.kvs, ams: if s.amd > 0 { 2 } else { 0 } },
+            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, rate1: s.att, rate2: dec, rate3: dec.saturating_sub(22).max(18), rate4: dec.saturating_sub(12).max(20), level1: 72, level2: 50, level3: 34, level4: 11, velocity: s.kvs, ams: if s.amd > 0 { 2 } else { 0 }, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
             // OP2 tine modulator with feedback
-            OperatorPatch { freq_coarse: s.mod_c, freq_fine: s.mod_f, detune: 0, waveform: s.mod_w, rate1: s.att.saturating_add(4).min(95), rate2: dec.saturating_add(6).min(95), rate3: dec.saturating_sub(16).max(14), rate4: dec.saturating_sub(8).max(16), level1: s.mod_l, level2: 38, level3: 22, level4: 7, velocity: s.kvs.saturating_add(1).min(7), ams: 0 },
+            OperatorPatch { freq_coarse: s.mod_c, freq_fine: s.mod_f, detune: 0, waveform: s.mod_w, rate1: s.att.saturating_add(4).min(95), rate2: dec.saturating_add(6).min(95), rate3: dec.saturating_sub(16).max(14), rate4: dec.saturating_sub(8).max(16), level1: s.mod_l, level2: 38, level3: 22, level4: 7, velocity: s.kvs.saturating_add(1).min(7), ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
             silent(),
             silent(),
             silent(),
@@ -250,6 +250,12 @@ fn build_organ(s: &OrganSpec) -> Patch {
         level4: 0,
         velocity: kvs,
         ams,
+        rate_scaling: 0,
+        kls_breakpoint: 0,
+        kls_left_depth: 0,
+        kls_right_depth: 0,
+        kls_left_curve: 0,
+        kls_right_curve: 0,
     };
     Patch {
         name: s.name.into(),
@@ -346,17 +352,17 @@ fn build_string(s: &StringSpec) -> Patch {
         volume: s.vol,
         operators: [
             // OP1 carrier: the body, slow swell; tremolo lands here
-            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, rate1: s.att, rate2: s.dec, rate3: 26, rate4: 30, level1: 74, level2: s.sus, level3: s.sus.saturating_mul(7) / 10, level4: 18, velocity: 2, ams: if s.amd > 0 { 2 } else { 0 } },
+            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, rate1: s.att, rate2: s.dec, rate3: 26, rate4: 30, level1: 74, level2: s.sus, level3: s.sus.saturating_mul(7) / 10, level4: 18, velocity: 2, ams: if s.amd > 0 { 2 } else { 0 }, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
             // OP2 modulator: brightness index
-            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: det, waveform: 1, rate1: s.att, rate2: s.dec, rate3: 26, rate4: 30, level1: s.bright, level2: s.bright.saturating_mul(6) / 10, level3: s.bright.saturating_mul(4) / 10, level4: 10, velocity: 0, ams: 0 },
+            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: det, waveform: 1, rate1: s.att, rate2: s.dec, rate3: 26, rate4: 30, level1: s.bright, level2: s.bright.saturating_mul(6) / 10, level3: s.bright.saturating_mul(4) / 10, level4: 10, velocity: 0, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
             // OP3 sub-octave glue
-            OperatorPatch { freq_coarse: 0, freq_fine: 50, detune: -det, waveform: 1, rate1: s.att, rate2: s.dec, rate3: 27, rate4: 31, level1: 44, level2: s.sus.saturating_mul(6) / 10, level3: s.sus.saturating_mul(4) / 10, level4: 9, velocity: 0, ams: 0 },
+            OperatorPatch { freq_coarse: 0, freq_fine: 50, detune: -det, waveform: 1, rate1: s.att, rate2: s.dec, rate3: 27, rate4: 31, level1: 44, level2: s.sus.saturating_mul(6) / 10, level3: s.sus.saturating_mul(4) / 10, level4: 9, velocity: 0, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
             // OP4 carrier 2x, detuned down: unison width
-            OperatorPatch { freq_coarse: 2, freq_fine: 0, detune: -det, waveform: 1, rate1: s.att, rate2: s.dec, rate3: 27, rate4: 31, level1: 54, level2: s.sus.saturating_mul(7) / 10, level3: s.sus.saturating_mul(5) / 10, level4: 14, velocity: 0, ams: if s.amd > 0 { 2 } else { 0 } },
+            OperatorPatch { freq_coarse: 2, freq_fine: 0, detune: -det, waveform: 1, rate1: s.att, rate2: s.dec, rate3: 27, rate4: 31, level1: 54, level2: s.sus.saturating_mul(7) / 10, level3: s.sus.saturating_mul(5) / 10, level4: 14, velocity: 0, ams: if s.amd > 0 { 2 } else { 0 }, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
             // OP5 carrier 2x, detuned up: unison width
-            OperatorPatch { freq_coarse: 2, freq_fine: 0, detune: det + 1, waveform: 1, rate1: s.att, rate2: s.dec, rate3: 27, rate4: 31, level1: 51, level2: s.sus.saturating_mul(7) / 10, level3: s.sus.saturating_mul(5) / 10, level4: 13, velocity: 0, ams: if s.amd > 0 { 2 } else { 0 } },
+            OperatorPatch { freq_coarse: 2, freq_fine: 0, detune: det + 1, waveform: 1, rate1: s.att, rate2: s.dec, rate3: 27, rate4: 31, level1: 51, level2: s.sus.saturating_mul(7) / 10, level3: s.sus.saturating_mul(5) / 10, level4: 13, velocity: 0, ams: if s.amd > 0 { 2 } else { 0 }, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
             // OP6 modulator 4x, feedback: upper sheen into OP4/OP5
-            OperatorPatch { freq_coarse: 4, freq_fine: 0, detune: 0, waveform: 1, rate1: s.att, rate2: s.dec, rate3: 27, rate4: 31, level1: 49, level2: s.bright.saturating_mul(5) / 10, level3: s.bright.saturating_mul(3) / 10, level4: 11, velocity: 0, ams: 0 },
+            OperatorPatch { freq_coarse: 4, freq_fine: 0, detune: 0, waveform: 1, rate1: s.att, rate2: s.dec, rate3: 27, rate4: 31, level1: 49, level2: s.bright.saturating_mul(5) / 10, level3: s.bright.saturating_mul(3) / 10, level4: 11, velocity: 0, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
         ],
     }
 }
@@ -431,9 +437,9 @@ fn build_fm2(s: &Fm2Spec) -> Patch {
         volume: s.vol,
         operators: [
             // OP1 carrier
-            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: s.w, rate1: s.att, rate2: s.dec, rate3: s.dec.saturating_sub(24).max(18), rate4: s.rel, level1: 76, level2: s.sus, level3: s.sus.saturating_mul(7) / 10, level4: 20, velocity: s.kvs, ams: 0 },
+            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: s.w, rate1: s.att, rate2: s.dec, rate3: s.dec.saturating_sub(24).max(18), rate4: s.rel, level1: 76, level2: s.sus, level3: s.sus.saturating_mul(7) / 10, level4: 20, velocity: s.kvs, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
             // OP2 feedback modulator
-            OperatorPatch { freq_coarse: s.mod_fc, freq_fine: s.mod_f, detune: 0, waveform: s.w, rate1: s.att.saturating_add(2).min(95), rate2: s.dec.saturating_add(4).min(95), rate3: s.dec.saturating_sub(18).max(16), rate4: s.rel.saturating_add(4).min(95), level1: s.mod_l, level2: 42, level3: 28, level4: 13, velocity: s.kvs.saturating_add(1).min(7), ams: 0 },
+            OperatorPatch { freq_coarse: s.mod_fc, freq_fine: s.mod_f, detune: 0, waveform: s.w, rate1: s.att.saturating_add(2).min(95), rate2: s.dec.saturating_add(4).min(95), rate3: s.dec.saturating_sub(18).max(16), rate4: s.rel.saturating_add(4).min(95), level1: s.mod_l, level2: 42, level3: 28, level4: 13, velocity: s.kvs.saturating_add(1).min(7), ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
             silent(),
             silent(),
             silent(),
@@ -481,6 +487,12 @@ fn build_supersaw(s: &SupersawSpec) -> Patch {
         level4: 22,
         velocity: vel,
         ams: 0,
+        rate_scaling: 0,
+        kls_breakpoint: 0,
+        kls_left_depth: 0,
+        kls_right_depth: 0,
+        kls_left_curve: 0,
+        kls_right_curve: 0,
     };
     Patch {
         name: s.name.into(),
@@ -537,17 +549,17 @@ fn build_tower(s: &TowerSpec) -> Patch {
         volume: s.vol,
         operators: [
             // OP1 carrier
-            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: s.w, rate1: s.att, rate2: s.dec, rate3: s.dec.saturating_sub(12).max(30), rate4: s.rel, level1: 77, level2: 61, level3: 47, level4: 29, velocity: 7, ams: 0 },
+            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: s.w, rate1: s.att, rate2: s.dec, rate3: s.dec.saturating_sub(12).max(30), rate4: s.rel, level1: 77, level2: 61, level3: 47, level4: 29, velocity: 7, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
             // OP2 tower root (2x)
-            OperatorPatch { freq_coarse: 2, freq_fine: 0, detune: 0, waveform: s.w, rate1: s.att.saturating_add(2).min(95), rate2: s.dec.saturating_add(4).min(95), rate3: s.dec.saturating_sub(10).max(30), rate4: s.rel.saturating_add(2).min(95), level1: s.bright, level2: 44, level3: 31, level4: 17, velocity: 5, ams: 0 },
+            OperatorPatch { freq_coarse: 2, freq_fine: 0, detune: 0, waveform: s.w, rate1: s.att.saturating_add(2).min(95), rate2: s.dec.saturating_add(4).min(95), rate3: s.dec.saturating_sub(10).max(30), rate4: s.rel.saturating_add(2).min(95), level1: s.bright, level2: 44, level3: 31, level4: 17, velocity: 5, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
             // OP3 (1x)
-            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: s.w, rate1: s.att.saturating_add(4).min(95), rate2: s.dec.saturating_add(6).min(95), rate3: s.dec.saturating_sub(8).max(28), rate4: s.rel.saturating_add(4).min(95), level1: 49, level2: 35, level3: 24, level4: 13, velocity: 0, ams: 0 },
+            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: s.w, rate1: s.att.saturating_add(4).min(95), rate2: s.dec.saturating_add(6).min(95), rate3: s.dec.saturating_sub(8).max(28), rate4: s.rel.saturating_add(4).min(95), level1: 49, level2: 35, level3: 24, level4: 13, velocity: 0, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
             // OP4 (4x)
-            OperatorPatch { freq_coarse: 4, freq_fine: 0, detune: 0, waveform: s.w, rate1: s.att.saturating_add(6).min(95), rate2: s.dec.saturating_add(8).min(95), rate3: s.dec.saturating_sub(6).max(26), rate4: s.rel.saturating_add(6).min(95), level1: 44, level2: 31, level3: 21, level4: 11, velocity: 0, ams: 0 },
+            OperatorPatch { freq_coarse: 4, freq_fine: 0, detune: 0, waveform: s.w, rate1: s.att.saturating_add(6).min(95), rate2: s.dec.saturating_add(8).min(95), rate3: s.dec.saturating_sub(6).max(26), rate4: s.rel.saturating_add(6).min(95), level1: 44, level2: 31, level3: 21, level4: 11, velocity: 0, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
             // OP5 (2x + fine)
-            OperatorPatch { freq_coarse: 2, freq_fine: 50, detune: 0, waveform: s.w, rate1: s.att.saturating_add(8).min(95), rate2: s.dec.saturating_add(10).min(95), rate3: s.dec.saturating_sub(4).max(24), rate4: s.rel.saturating_add(8).min(95), level1: 41, level2: 29, level3: 19, level4: 9, velocity: 0, ams: 0 },
+            OperatorPatch { freq_coarse: 2, freq_fine: 50, detune: 0, waveform: s.w, rate1: s.att.saturating_add(8).min(95), rate2: s.dec.saturating_add(10).min(95), rate3: s.dec.saturating_sub(4).max(24), rate4: s.rel.saturating_add(8).min(95), level1: 41, level2: 29, level3: 19, level4: 9, velocity: 0, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
             // OP6 tower top (3x), feedback source
-            OperatorPatch { freq_coarse: 3, freq_fine: 0, detune: 0, waveform: s.w, rate1: s.att.saturating_add(10).min(95), rate2: s.dec.saturating_add(12).min(95), rate3: s.dec.saturating_sub(2).max(22), rate4: s.rel.saturating_add(10).min(95), level1: 39, level2: 27, level3: 17, level4: 7, velocity: 0, ams: 0 },
+            OperatorPatch { freq_coarse: 3, freq_fine: 0, detune: 0, waveform: s.w, rate1: s.att.saturating_add(10).min(95), rate2: s.dec.saturating_add(12).min(95), rate3: s.dec.saturating_sub(2).max(22), rate4: s.rel.saturating_add(10).min(95), level1: 39, level2: 27, level3: 17, level4: 7, velocity: 0, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
         ],
     }
 }
@@ -569,17 +581,17 @@ fn build_bell(name: &str, mod_c: u8, mod_f: u8, mod_l: u8, att: u8, dec: u8, rel
         volume: vol,
         operators: [
             // OP1 carrier: strike tone
-            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, rate1: att, rate2: dec, rate3: dec.saturating_sub(30).max(20), rate4: rel, level1: 74, level2: 40, level3: 16, level4: 0, velocity: kvs, ams: if amd > 0 { 1 } else { 0 } },
+            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, rate1: att, rate2: dec, rate3: dec.saturating_sub(30).max(20), rate4: rel, level1: 74, level2: 40, level3: 16, level4: 0, velocity: kvs, ams: if amd > 0 { 1 } else { 0 }, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
             // OP2 modulator: inharmonic strike
-            OperatorPatch { freq_coarse: mod_c, freq_fine: mod_f, detune: 0, waveform: 1, rate1: att, rate2: dec.saturating_add(8).min(95), rate3: dec.saturating_sub(26).max(16), rate4: rel, level1: mod_l, level2: 34, level3: 12, level4: 0, velocity: kvs.saturating_add(1).min(7), ams: 0 },
+            OperatorPatch { freq_coarse: mod_c, freq_fine: mod_f, detune: 0, waveform: 1, rate1: att, rate2: dec.saturating_add(8).min(95), rate3: dec.saturating_sub(26).max(16), rate4: rel, level1: mod_l, level2: 34, level3: 12, level4: 0, velocity: kvs.saturating_add(1).min(7), ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
             // OP3 partial 2x
-            OperatorPatch { freq_coarse: 2, freq_fine: 37, detune: 0, waveform: 1, rate1: att, rate2: dec.saturating_sub(12).max(20), rate3: dec.saturating_sub(34).max(16), rate4: rel, level1: 47, level2: 24, level3: 9, level4: 0, velocity: 0, ams: 0 },
+            OperatorPatch { freq_coarse: 2, freq_fine: 37, detune: 0, waveform: 1, rate1: att, rate2: dec.saturating_sub(12).max(20), rate3: dec.saturating_sub(34).max(16), rate4: rel, level1: 47, level2: 24, level3: 9, level4: 0, velocity: 0, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
             // OP4 partial 3x
-            OperatorPatch { freq_coarse: 3, freq_fine: 0, detune: 0, waveform: 1, rate1: att, rate2: dec.saturating_sub(20).max(18), rate3: dec.saturating_sub(40).max(14), rate4: rel, level1: 37, level2: 18, level3: 7, level4: 0, velocity: 0, ams: 0 },
+            OperatorPatch { freq_coarse: 3, freq_fine: 0, detune: 0, waveform: 1, rate1: att, rate2: dec.saturating_sub(20).max(18), rate3: dec.saturating_sub(40).max(14), rate4: rel, level1: 37, level2: 18, level3: 7, level4: 0, velocity: 0, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
             // OP5 partial 1x, slightly flat: beating shimmer
-            OperatorPatch { freq_coarse: 1, freq_fine: 41, detune: -2, waveform: 1, rate1: att, rate2: dec.saturating_sub(16).max(18), rate3: dec.saturating_sub(36).max(14), rate4: rel, level1: 33, level2: 16, level3: 6, level4: 0, velocity: 0, ams: 0 },
+            OperatorPatch { freq_coarse: 1, freq_fine: 41, detune: -2, waveform: 1, rate1: att, rate2: dec.saturating_sub(16).max(18), rate3: dec.saturating_sub(36).max(14), rate4: rel, level1: 33, level2: 16, level3: 6, level4: 0, velocity: 0, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
             // OP6 feedback modulator into OP3/OP4/OP5
-            OperatorPatch { freq_coarse: 5, freq_fine: 0, detune: 0, waveform: 1, rate1: att, rate2: dec.saturating_add(4).min(95), rate3: dec.saturating_sub(30).max(14), rate4: rel, level1: 51, level2: 28, level3: 11, level4: 0, velocity: 0, ams: 0 },
+            OperatorPatch { freq_coarse: 5, freq_fine: 0, detune: 0, waveform: 1, rate1: att, rate2: dec.saturating_add(4).min(95), rate3: dec.saturating_sub(30).max(14), rate4: rel, level1: 51, level2: 28, level3: 11, level4: 0, velocity: 0, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
         ],
     }
 }
@@ -636,12 +648,12 @@ fn synth_bank() -> Vec<Patch> {
         lfo_wave: 4,
         volume: vol,
         operators: [
-            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, rate1: att, rate2: 30, rate3: 25, rate4: 30, level1: 72, level2: 57, level3: 42, level4: 26, velocity: 2, ams: 1 },
-            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: det, waveform: 1, rate1: att, rate2: 30, rate3: 25, rate4: 30, level1: bright, level2: 36, level3: 24, level4: 12, velocity: 0, ams: 1 },
-            OperatorPatch { freq_coarse: 0, freq_fine: 50, detune: -det, waveform: 1, rate1: att, rate2: 32, rate3: 26, rate4: 32, level1: 44, level2: 28, level3: 18, level4: 8, velocity: 0, ams: 0 },
-            OperatorPatch { freq_coarse: 2, freq_fine: 0, detune: -det, waveform: 1, rate1: att, rate2: 32, rate3: 26, rate4: 32, level1: 52, level2: 38, level3: 26, level4: 13, velocity: 0, ams: 1 },
-            OperatorPatch { freq_coarse: 2, freq_fine: 0, detune: det + 1, waveform: 1, rate1: att, rate2: 32, rate3: 26, rate4: 32, level1: 49, level2: 36, level3: 24, level4: 12, velocity: 0, ams: 1 },
-            OperatorPatch { freq_coarse: 4, freq_fine: 0, detune: 0, waveform: 1, rate1: att, rate2: 32, rate3: 26, rate4: 32, level1: 47, level2: 33, level3: 22, level4: 10, velocity: 0, ams: 0 },
+            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, rate1: att, rate2: 30, rate3: 25, rate4: 30, level1: 72, level2: 57, level3: 42, level4: 26, velocity: 2, ams: 1, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
+            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: det, waveform: 1, rate1: att, rate2: 30, rate3: 25, rate4: 30, level1: bright, level2: 36, level3: 24, level4: 12, velocity: 0, ams: 1, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
+            OperatorPatch { freq_coarse: 0, freq_fine: 50, detune: -det, waveform: 1, rate1: att, rate2: 32, rate3: 26, rate4: 32, level1: 44, level2: 28, level3: 18, level4: 8, velocity: 0, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
+            OperatorPatch { freq_coarse: 2, freq_fine: 0, detune: -det, waveform: 1, rate1: att, rate2: 32, rate3: 26, rate4: 32, level1: 52, level2: 38, level3: 26, level4: 13, velocity: 0, ams: 1, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
+            OperatorPatch { freq_coarse: 2, freq_fine: 0, detune: det + 1, waveform: 1, rate1: att, rate2: 32, rate3: 26, rate4: 32, level1: 49, level2: 36, level3: 24, level4: 12, velocity: 0, ams: 1, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
+            OperatorPatch { freq_coarse: 4, freq_fine: 0, detune: 0, waveform: 1, rate1: att, rate2: 32, rate3: 26, rate4: 32, level1: 47, level2: 33, level3: 22, level4: 10, velocity: 0, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
         ],
     };
     bank.push(pad("WARM PAD", 34, 48, 5, 20, 3, 70));
@@ -658,12 +670,12 @@ fn synth_bank() -> Vec<Patch> {
         lfo_wave: 4,
         volume: 76,
         operators: [
-            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, rate1: 82, rate2: 50, rate3: 40, rate4: 46, level1: 78, level2: 60, level3: 52, level4: 0, velocity: 6, ams: 0 },
-            OperatorPatch { freq_coarse: 2, freq_fine: 0, detune: 0, waveform: 1, rate1: 84, rate2: 52, rate3: 42, rate4: 48, level1: 64, level2: 50, level3: 44, level4: 0, velocity: 7, ams: 0 },
-            OperatorPatch { freq_coarse: 2, freq_fine: 0, detune: 0, waveform: 1, rate1: 78, rate2: 48, rate3: 38, rate4: 44, level1: 56, level2: 44, level3: 38, level4: 0, velocity: 3, ams: 0 },
-            OperatorPatch { freq_coarse: 3, freq_fine: 0, detune: 0, waveform: 1, rate1: 76, rate2: 46, rate3: 36, rate4: 42, level1: 46, level2: 40, level3: 34, level4: 0, velocity: 0, ams: 0 },
-            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: -3, waveform: 1, rate1: 82, rate2: 50, rate3: 40, rate4: 46, level1: 50, level2: 42, level3: 36, level4: 0, velocity: 4, ams: 0 },
-            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, rate1: 82, rate2: 50, rate3: 40, rate4: 46, level1: 60, level2: 48, level3: 42, level4: 0, velocity: 0, ams: 0 },
+            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, rate1: 82, rate2: 50, rate3: 40, rate4: 46, level1: 78, level2: 60, level3: 52, level4: 0, velocity: 6, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
+            OperatorPatch { freq_coarse: 2, freq_fine: 0, detune: 0, waveform: 1, rate1: 84, rate2: 52, rate3: 42, rate4: 48, level1: 64, level2: 50, level3: 44, level4: 0, velocity: 7, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
+            OperatorPatch { freq_coarse: 2, freq_fine: 0, detune: 0, waveform: 1, rate1: 78, rate2: 48, rate3: 38, rate4: 44, level1: 56, level2: 44, level3: 38, level4: 0, velocity: 3, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
+            OperatorPatch { freq_coarse: 3, freq_fine: 0, detune: 0, waveform: 1, rate1: 76, rate2: 46, rate3: 36, rate4: 42, level1: 46, level2: 40, level3: 34, level4: 0, velocity: 0, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
+            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: -3, waveform: 1, rate1: 82, rate2: 50, rate3: 40, rate4: 46, level1: 50, level2: 42, level3: 36, level4: 0, velocity: 4, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
+            OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, rate1: 82, rate2: 50, rate3: 40, rate4: 46, level1: 60, level2: 48, level3: 42, level4: 0, velocity: 0, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
         ],
     });
     bank

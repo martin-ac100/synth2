@@ -55,13 +55,81 @@ pub const VELOCITY_DATA: [u8; 64] = [
     252, 253, 254,
 ];
 
+/// Keyboard rate scaling (dexed dx7note.cc `ScaleRate`): the envelope qrate
+/// offset in microsteps for one note, 0..=27. Higher notes get faster
+/// envelope segments; `sensitivity` is the patch's 0..=7 KRS depth.
+pub fn scale_rate(note: u8, sensitivity: u8) -> i32 {
+    let x = ((note as i32) / 3 - 7).clamp(0, 31);
+    let sensitivity = sensitivity.min(7) as i32;
+    (sensitivity * x) >> 3
+}
+
+/// KLS exponential curve table, verbatim from dexed `exp_scale_data`
+/// (33 entries, one per three-semitone group, saturating at 250).
+const EXP_SCALE_DATA: [i32; 33] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 14, 16, 19, 23, 27, 33, 39, 47, 56, 66,
+    80, 94, 110, 126, 142, 158, 174, 190, 206, 222, 238, 250,
+];
+
+/// One side of the keyboard level scaling curve (dexed `ScaleCurve`).
+/// `group` is the distance from the breakpoint in three-semitone steps;
+/// the result is a signed offset in the `scaleoutlevel` 0..=127 domain
+/// (one unit ≈ 0.75 dB). Curves: 0 = -LIN, 1 = -EXP, 2 = +EXP, 3 = +LIN;
+/// the -curves (0/1) attenuate away from the breakpoint, +curves boost.
+fn scale_curve(group: i32, depth: u8, curve: u8) -> i32 {
+    let depth = depth.min(99) as i32;
+    let scale = if curve == 0 || curve == 3 {
+        // linear
+        (group * depth * 329) >> 12
+    } else {
+        // exponential, table saturates at group 32 like the reference
+        let raw = EXP_SCALE_DATA[group.clamp(0, 32) as usize];
+        (raw * depth * 329) >> 15
+    };
+    if curve < 2 {
+        -scale
+    } else {
+        scale
+    }
+}
+
+/// Keyboard level scaling (dexed dx7note.cc `ScaleLevel`): the signed
+/// output-level offset for one note. The breakpoint hinge sits at
+/// MIDI note = `breakpoint + 17` (patch byte 43 = C4/MIDI 60), with a
+/// three-semitone dead zone centred on the hinge. Returns 0 when both
+/// depths are 0, so the neutral default is genuinely neutral. The result
+/// is NOT pre-clamped: callers clamp the summed output level (dexed does
+/// `scaleoutlevel + level_scaling` then `min(127)`).
+pub fn scale_level(
+    note: u8,
+    breakpoint: u8,
+    left_depth: u8,
+    right_depth: u8,
+    left_curve: u8,
+    right_curve: u8,
+) -> i32 {
+    let offset = note as i32 - breakpoint as i32 - 17;
+    if offset >= 0 {
+        scale_curve((offset + 1) / 3, right_depth, right_curve)
+    } else {
+        scale_curve(-(offset - 1) / 3, left_depth, left_curve)
+    }
+}
+
 /// Compute the per-operator output level (microsteps) for a given velocity
 /// (dexed render loop). The output level is the operator's dexed `output_level`
 /// (hardcoded 99 — the dexed default, matching the reference render) plus the
-/// KVS-scaled velocity contribution. Keyboard level scaling is not modelled
-/// (breakpoint/depths stay at their dexed defaults of 0).
-pub fn compute_outlevel(output_level: u8, velocity: u8, velocity_sensitivity: u8) -> i32 {
-    let outlevel = scale_outlevel(output_level).min(127) << 5;
+/// KVS-scaled velocity contribution. `kls_offset` is the keyboard level
+/// scaling offset from [`scale_level`], added in the dexed order:
+/// `scaleoutlevel + kls` clamped to 127, shifted <<5, then velocity, then
+/// floored at 0 (dx7note.cc `Dx7Note::init`).
+pub fn compute_outlevel(
+    output_level: u8,
+    velocity: u8,
+    velocity_sensitivity: u8,
+    kls_offset: i32,
+) -> i32 {
+    let outlevel = (scale_outlevel(output_level) + kls_offset).min(127) << 5;
     (outlevel + scale_velocity(velocity as i32, velocity_sensitivity)).max(0)
 }
 
@@ -381,20 +449,33 @@ fn build_waveform(w: u8) -> Vec<f32> {
         return table; // blank waveform
     }
     // Sharp digital timbres (33..=35), peak-normalized so FM levels match
-    // the sine operator. Below ~F#5 the saw/square harmonic limits stay
-    // under Nyquist; above that the topmost harmonics fold back, the
-    // classic digital-synth character.
+    // the sine operator. Saw/square harmonic amplitudes are Lanczos-windowed
+    // (sigma = sinc(k/N) per harmonic), so the top harmonics taper toward
+    // zero instead of folding back as hard aliasing above Nyquist on high
+    // notes — the same trick band-limited wavetables use. Below ~F#5 the
+    // harmonic limits stay under Nyquist anyway.
     match w {
         33 => {
-            // Saw: all harmonics 1..=32 at 1/k.
-            let harmonics: Vec<(u32, f32)> = (1..=32).map(|k| (k, 1.0 / k as f32)).collect();
+            // Saw: harmonics 1..=32 at (1/k)·sinc(k/33).
+            let harmonics: Vec<(u32, f32)> = (1..=32)
+                .map(|k| {
+                    let x = std::f32::consts::PI * k as f32 / 33.0;
+                    (k, x.sin() / x / k as f32)
+                })
+                .collect();
             synthesize_harmonics(&mut table, &harmonics);
             normalize_peak(&mut table);
             return table;
         }
         34 => {
-            // Square: odd harmonics 1..=31 at 1/k.
-            let harmonics: Vec<(u32, f32)> = (1..=31).step_by(2).map(|k| (k, 1.0 / k as f32)).collect();
+            // Square: odd harmonics 1..=31 at (1/k)·sinc(k/32).
+            let harmonics: Vec<(u32, f32)> = (1..=31)
+                .step_by(2)
+                .map(|k| {
+                    let x = std::f32::consts::PI * k as f32 / 32.0;
+                    (k, x.sin() / x / k as f32)
+                })
+                .collect();
             synthesize_harmonics(&mut table, &harmonics);
             normalize_peak(&mut table);
             return table;
@@ -616,6 +697,69 @@ mod tests {
     }
 
     #[test]
+    fn scale_rate_matches_reference() {
+        // dexed ScaleRate: x = min(31, max(0, note/3 - 7)); delta = (sens*x) >> 3.
+        assert_eq!(scale_rate(60, 0), 0); // neutral depth: never scales
+        assert_eq!(scale_rate(21, 7), 0); // bottom of the keyboard: x clamps to 0
+        assert!(scale_rate(96, 7) > scale_rate(36, 7)); // higher note, faster
+        assert_eq!(scale_rate(96, 7), (7 * 25) >> 3); // x = 96/3 - 7 = 25
+        assert_eq!(scale_rate(127, 7), (7 * 31) >> 3); // x clamps at 31: max offset 27
+    }
+
+    #[test]
+    fn scale_level_matches_dexed_goldens() {
+        // Goldens computed directly from asb2m10/dexed source/msfa/dx7note.cc
+        // ScaleLevel/ScaleCurve: offset = note - bp - 17; group = (offset+1)/3
+        // (right) or -(offset-1)/3 (left); linear (curve 0/3) = (group*depth*329)>>12;
+        // exp (curve 1/2) = (exp_scale_data[min(group,32)]*depth*329)>>15; curves
+        // 0/1 negate. Curve encoding 0=-LIN, 1=-EXP, 2=+EXP, 3=+LIN.
+        let cases: [(u8, u8, u8, u8, u8, u8, i32); 9] = [
+            (36, 39, 99, 99, 0, 0, -55),  // left -LIN: roll off below breakpoint
+            (108, 39, 0, 99, 0, 2, 38),   // right +EXP: boost above breakpoint
+            (60, 39, 50, 99, 1, 3, 7),    // right +LIN
+            (48, 60, 99, 50, 1, 0, -10),  // left -EXP
+            (56, 39, 99, 99, 2, 2, 0),    // exactly at the hinge (bp + 17) -> 0
+            (100, 39, 0, 0, 2, 2, 0),     // depth 0 -> 0
+            (120, 39, 0, 99, 0, 3, 166),  // right +LIN, past 127 (caller clamps)
+            (30, 60, 99, 0, 2, 0, 32),    // left +EXP: boost below breakpoint
+            (24, 39, 99, 0, 0, 0, -87),   // left -LIN
+        ];
+        for &(note, bp, ld, rd, lc, rc, expected) in &cases {
+            assert_eq!(
+                scale_level(note, bp, ld, rd, lc, rc),
+                expected,
+                "scale_level({note}, bp {bp}, L {ld} c{lc}, R {rd} c{rc})"
+            );
+        }
+    }
+
+    #[test]
+    fn scale_level_signs_and_hinge() {
+        // -curves (0/1) attenuate away from the breakpoint, +curves (2/3) boost.
+        assert!(scale_level(36, 39, 99, 99, 0, 0) < 0);
+        assert!(scale_level(36, 39, 99, 99, 1, 1) < 0);
+        assert!(scale_level(36, 39, 99, 99, 2, 2) > 0);
+        assert!(scale_level(36, 39, 99, 99, 3, 3) > 0);
+        // Neutral default (all depths 0): no offset at any note, any curve.
+        for note in [21u8, 60, 96, 120] {
+            assert_eq!(scale_level(note, 43, 0, 0, 3, 3), 0);
+        }
+        // Three-semitone dead zone centred on the hinge (bp 43 + 17 = C4).
+        for note in [59u8, 60, 61] {
+            assert_eq!(scale_level(note, 43, 99, 99, 3, 3), 0, "hinge note {note}");
+        }
+    }
+
+    #[test]
+    fn compute_outlevel_applies_kls_in_dexed_order() {
+        // dexed order: scaleoutlevel + kls -> min(127) -> <<5 -> + velocity -> max(0).
+        assert_eq!(compute_outlevel(99, 64, 0, 0), 127 << 5); // neutral: unchanged
+        assert_eq!(compute_outlevel(99, 64, 0, -32), 95 << 5); // KLS attenuation
+        assert_eq!(compute_outlevel(99, 64, 0, 500), 127 << 5); // boost clamps at 127
+        assert_eq!(compute_outlevel(99, 64, 0, -1000), 0); // deep cut silences, no wrap
+    }
+
+    #[test]
     fn envelope_attack_decay_release() {
         let op = OperatorPatch {
             rate1: 90,
@@ -629,7 +773,7 @@ mod tests {
             ..OperatorPatch::default()
         };
         let mut env = DexedEnvelope::new();
-        let outlevel = compute_outlevel(99, 100, op.velocity);
+        let outlevel = compute_outlevel(99, 100, op.velocity, 0);
         env.init(
             [op.rate1, op.rate2, op.rate3, op.rate4],
             [op.level1, op.level2, op.level3, op.level4],
@@ -681,7 +825,7 @@ mod tests {
         // The dexed attack jump: full ramp completes in a handful of block
         // calls (not hundreds of samples).
         let mut env = DexedEnvelope::new();
-        let outlevel = compute_outlevel(99, 100, 0);
+        let outlevel = compute_outlevel(99, 100, 0, 0);
         env.init([72, 48, 32, 52], [71, 54, 37, 14], outlevel, 0, 44100.0);
         let mut calls = 0;
         while env.ix == 0 && calls < 50 {
@@ -696,12 +840,12 @@ mod tests {
     fn envelope_update_keeps_segment() {
         // Live patch edits update targets without retriggering the attack.
         let mut env = DexedEnvelope::new();
-        env.init([60, 45, 35, 45], [77, 61, 47, 29], compute_outlevel(99, 100, 7), 0, 44100.0);
+        env.init([60, 45, 35, 45], [77, 61, 47, 29], compute_outlevel(99, 100, 7, 0), 0, 44100.0);
         for _ in 0..50 {
             env.getsample();
         }
         let ix_before = env.ix;
-        env.update([60, 45, 35, 45], [77, 61, 47, 29], compute_outlevel(99, 100, 0), 0, 44100.0);
+        env.update([60, 45, 35, 45], [77, 61, 47, 29], compute_outlevel(99, 100, 0, 0), 0, 44100.0);
         assert_eq!(env.ix, ix_before);
     }
 
@@ -709,7 +853,7 @@ mod tests {
     fn envelope_is_inactive_after_release_completes() {
         // L4 = 0 → release end recycles the envelope.
         let mut env = DexedEnvelope::new();
-        env.init([90, 60, 40, 40], [70, 50, 30, 0], compute_outlevel(99, 100, 0), 0, 44100.0);
+        env.init([90, 60, 40, 40], [70, 50, 30, 0], compute_outlevel(99, 100, 0, 0), 0, 44100.0);
         for _ in 0..200 {
             env.getsample();
         }

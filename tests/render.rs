@@ -24,6 +24,12 @@ fn loud_patch() -> Patch {
         level4: 0,
         velocity: 0,
         ams: 0,
+        rate_scaling: 0,
+        kls_breakpoint: 0,
+        kls_left_depth: 0,
+        kls_right_depth: 0,
+        kls_left_curve: 0,
+        kls_right_curve: 0,
     };
     p
 }
@@ -70,4 +76,144 @@ fn all_presets_render_without_panic() {
         assert!(stats.peak > 0.001, "preset {} silent", preset.name);
         assert_eq!(stats.clipped, 0, "preset {} clips", preset.name);
     }
+}
+
+/// A patch with every KRS/KLS field at its neutral 0 default (the state of
+/// every pre-KRS/KLS saved patch and of the legacy PRESETS).
+fn neutral_krs_kls_patch() -> Patch {
+    let mut p = Patch::default();
+    p.algorithm = 15; // UI 16: single-carrier FM tower
+    p.feedback = 3;
+    p.volume = 80;
+    p.operators[0] = OperatorPatch {
+        freq_coarse: 1,
+        freq_fine: 0,
+        detune: 0,
+        waveform: 1,
+        rate1: 90,
+        rate2: 50,
+        rate3: 50,
+        rate4: 50,
+        level1: 89,
+        level2: 69,
+        level3: 49,
+        level4: 0,
+        velocity: 0,
+        ams: 0,
+        rate_scaling: 0,
+        kls_breakpoint: 0,
+        kls_left_depth: 0,
+        kls_right_depth: 0,
+        kls_left_curve: 0,
+        kls_right_curve: 0,
+    };
+    p
+}
+
+#[test]
+fn neutral_krs_kls_render_is_byte_identical() {
+    // Zero-timbre-drift guarantee: a patch with neutral (0) KRS/KLS must
+    // render bit-identically to the pre-KRS/KLS engine, so legacy saved
+    // patches and PRESETS are untouched. Golden checksums were captured
+    // from the engine before the KRS/KLS wiring landed (see the task's
+    // Pass 1); any drift in the neutral path fails here.
+    let golden: [(u8, u64); 2] = [
+        (60, 0x900c1160fbcb3182),
+        (96, 0xb395e399a6e2a871),
+    ];
+    for (note, expected) in golden {
+        let mut e = Engine::new(neutral_krs_kls_patch());
+        e.note_on(note, 100);
+        let mut buf = vec![0.0f32; 4410 * 2];
+        e.render(&mut buf, 44100.0);
+        let sum: u64 = buf
+            .iter()
+            .map(|&s| s.to_bits() as u64)
+            .fold(0u64, |a, b| a.wrapping_mul(0x100000001b3).wrapping_add(b));
+        assert_eq!(sum, expected, "neutral KRS/KLS render drifted at note {note}");
+    }
+}
+
+/// UI 16 (pure FM tower): OP1 is the only carrier; silence the rest so a
+/// single operator's KRS/KLS behaviour is measured in isolation.
+fn single_carrier_patch(op0: OperatorPatch) -> Patch {
+    let mut p = Patch::default();
+    p.algorithm = 15;
+    p.feedback = 3;
+    p.volume = 80;
+    p.operators[0] = op0;
+    for o in p.operators.iter_mut().skip(1) {
+        o.level1 = 0;
+        o.level2 = 0;
+        o.level3 = 0;
+        o.level4 = 0;
+    }
+    p
+}
+
+#[test]
+fn kls_high_register_roll_off_attenuates() {
+    // -LIN roll-off above the C4 hinge (breakpoint 43): note 96 must be
+    // much quieter than note 60 through the engine wiring, not just in
+    // the scale_level unit test.
+    let mut op = OperatorPatch::default();
+    op.freq_coarse = 1;
+    op.rate1 = 90;
+    op.rate2 = 50;
+    op.rate3 = 50;
+    op.rate4 = 50;
+    op.level1 = 89;
+    op.level2 = 69;
+    op.level3 = 49;
+    op.level4 = 0;
+    op.kls_breakpoint = 43;
+    op.kls_right_depth = 99;
+    op.kls_right_curve = 0; // -LIN
+    let p = single_carrier_patch(op);
+    let peak_at = |note: u8| {
+        let mut e = Engine::new(p.clone());
+        e.note_on(note, 100);
+        let mut buf = vec![0.0f32; 4410 * 2];
+        e.render(&mut buf, 44100.0);
+        wav::Stats::compute(&buf).peak
+    };
+    let low = peak_at(60);
+    let high = peak_at(96);
+    assert!(low > 0.05, "hinge note should be loud: {low}");
+    assert!(
+        high < low / 4.0,
+        "KLS roll-off too weak through the engine: {high} vs {low}"
+    );
+}
+
+#[test]
+fn krs_makes_high_notes_attack_faster() {
+    // Full KRS depth on a slow attack: the high note's envelope must reach
+    // audible level sooner than the low note's (engine -> envelope wiring).
+    let mut op = OperatorPatch::default();
+    op.freq_coarse = 1;
+    op.rate1 = 15; // deliberately slow attack
+    op.rate2 = 50;
+    op.rate3 = 50;
+    op.rate4 = 50;
+    op.level1 = 89;
+    op.level2 = 69;
+    op.level3 = 49;
+    op.level4 = 0;
+    op.rate_scaling = 7;
+    let p = single_carrier_patch(op);
+    let peak_at = |note: u8| {
+        let mut e = Engine::new(p.clone());
+        e.note_on(note, 100);
+        // 0.2 s: the high note finishes its attack, the low one is still ramping.
+        let mut buf = vec![0.0f32; 8820 * 2];
+        e.render(&mut buf, 44100.0);
+        wav::Stats::compute(&buf).peak
+    };
+    let low = peak_at(60);
+    let high = peak_at(96);
+    assert!(
+        high > low * 2.0,
+        "KRS did not speed up the high note: {high} vs {low}"
+    );
 }

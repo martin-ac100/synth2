@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex};
 
 use crate::dx7::algorithm::{Algorithm, ALGORITHMS};
 use crate::dx7::operator::{
-    compute_outlevel, level_gain, lfo_pmd_to_cents, DexedEnvelope, LfoState, OperatorState,
-    WaveTables, BLOCK_SAMPLES,
+    compute_outlevel, level_gain, lfo_pmd_to_cents, scale_level, scale_rate, DexedEnvelope,
+    LfoState, OperatorState, WaveTables, BLOCK_SAMPLES,
 };
 use crate::dx7::patch::{Patch, POLYPHONY};
 
@@ -105,12 +105,25 @@ impl Voice {
         self.key_held = true;
         self.sample_rate = sample_rate;
         for (i, op) in self.patch.operators.iter().enumerate() {
-            let outlevel = compute_outlevel(99, self.velocity, op.velocity);
+            // KLS/KRS are per-note constants (dexed dx7note.cc::init): the
+            // level offset folds into the envelope target, the rate offset
+            // into every segment's qrate. Computed here at note-on only —
+            // never in the render path.
+            let kls = scale_level(
+                self.note,
+                op.kls_breakpoint,
+                op.kls_left_depth,
+                op.kls_right_depth,
+                op.kls_left_curve,
+                op.kls_right_curve,
+            );
+            let outlevel = compute_outlevel(99, self.velocity, op.velocity, kls);
+            let krs = scale_rate(self.note, op.rate_scaling);
             self.envs[i].init(
                 [op.rate1, op.rate2, op.rate3, op.rate4],
                 [op.level1, op.level2, op.level3, op.level4],
                 outlevel,
-                0,
+                krs,
                 sample_rate,
             );
         }
@@ -154,12 +167,21 @@ impl Voice {
             self.fb_buf = [0.0, 0.0];
         }
         for (i, op) in patch.operators.iter().enumerate() {
-            let outlevel = compute_outlevel(99, self.velocity, op.velocity);
+            let kls = scale_level(
+                self.note,
+                op.kls_breakpoint,
+                op.kls_left_depth,
+                op.kls_right_depth,
+                op.kls_left_curve,
+                op.kls_right_curve,
+            );
+            let outlevel = compute_outlevel(99, self.velocity, op.velocity, kls);
+            let krs = scale_rate(self.note, op.rate_scaling);
             self.envs[i].update(
                 [op.rate1, op.rate2, op.rate3, op.rate4],
                 [op.level1, op.level2, op.level3, op.level4],
                 outlevel,
-                0,
+                krs,
                 self.sample_rate,
             );
         }
@@ -653,6 +675,12 @@ mod tests {
             level4: 0,
             velocity: 0,
             ams: 0,
+            rate_scaling: 0,
+            kls_breakpoint: 0,
+            kls_left_depth: 0,
+            kls_right_depth: 0,
+            kls_left_curve: 0,
+            kls_right_curve: 0,
         };
         p
     }
