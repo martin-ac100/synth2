@@ -937,6 +937,126 @@ mod tests {
     }
 
     #[test]
+    fn krs_makes_high_notes_decay_faster() {
+        // rate_scaling 7: the KRS offset is (7·(note/3 − 7)) >> 3 microsteps
+        // added to every segment qrate — C2 (note 36) gets +4, C6 (note 84)
+        // gets +18. With rate2 = 40 both stay under the qrate cap (63), so
+        // C6's decay segment runs ~10x faster and parks at level3 while C2
+        // is still sliding down.
+        let mut p = audible_patch();
+        for op in p.operators.iter_mut() {
+            op.rate_scaling = 7;
+            op.rate2 = 40;
+        }
+        let rate = 44100.0;
+        let render = |note: u8| {
+            let mut e = Engine::new(p.clone());
+            e.note_on(note, 100);
+            let mut buf = vec![0.0f32; rate as usize * 2];
+            e.render(&mut buf, rate);
+            buf
+        };
+        let lo = render(36); // C2
+        let hi = render(84); // C6
+        // RMS over the decay window (attack is a near-instant jump at these
+        // rates; both voices are in the L2→L3 slide well before 0.25 s).
+        let rms = |b: &[f32]| {
+            let (mut sum, mut n) = (0.0f64, 0usize);
+            for s in b[11025..].chunks_exact(2) {
+                sum += (s[0] as f64) * (s[0] as f64);
+                n += 1;
+            }
+            (sum / n as f64).sqrt() as f32
+        };
+        let (rms_lo, rms_hi) = (rms(&lo), rms(&hi));
+        assert!(rms_lo > 0.0 && rms_hi > 0.0, "decay window silent: {rms_lo} / {rms_hi}");
+        assert!(rms_hi < rms_lo * 0.9, "KRS 7 did not speed up C6's decay: {rms_hi} vs {rms_lo}");
+    }
+
+    #[test]
+    fn kls_right_depth_darkens_high_notes_without_silencing_them() {
+        // UI 18 star routing: OP1 is the only carrier; OP2/OP3/OP4 feed it
+        // directly. OP2 is the modulator with -LIN KLS (bp 43, depth 50):
+        // at C6 (hinge = 43 + 17 = 60, 24 semitones above) the offset is
+        // -(8·50·329)>>12 = -32 level units → the modulator runs 16x shallower,
+        // the spectrum loses its sidebands. The carrier has no KLS, so its
+        // envelope — and hence the voice volume — is untouched.
+        let mut p = audible_patch();
+        p.algorithm = 17;
+        p.feedback = 0;
+        // Silence every operator except the carrier (idx 0) and modulator (idx 1).
+        for op in p.operators.iter_mut().skip(2) {
+            op.level1 = 0;
+            op.level2 = 0;
+            op.level3 = 0;
+            op.level4 = 0;
+        }
+        p.operators[1] = OperatorPatch {
+            freq_coarse: 3,
+            freq_fine: 0,
+            detune: 0,
+            waveform: 1,
+            rate1: 90,
+            rate2: 50,
+            rate3: 50,
+            rate4: 50,
+            level1: 85,
+            level2: 60,
+            level3: 45,
+            level4: 0,
+            velocity: 0,
+            ams: 0,
+            rate_scaling: 0,
+            kls_breakpoint: 43,
+            kls_left_depth: 0,
+            kls_right_depth: 0, // set per engine below
+            kls_left_curve: 0,
+            kls_right_curve: 0, // 0 = -LIN
+        };
+        let rate = 44100.0;
+        let render = |depth: u8, note: u8| {
+            let mut q = p.clone();
+            q.operators[1].kls_right_depth = depth;
+            let mut e = Engine::new(q);
+            e.note_on(note, 100);
+            let mut buf = vec![0.0f32; (rate as usize) / 2 * 2];
+            e.render(&mut buf, rate);
+            buf
+        };
+        // ZCR on the left channel only, past the attack transient.
+        let zcr = |buf: &[f32]| {
+            let mut z = 0usize;
+            let mut prev = buf[2205 * 2] >= 0.0;
+            for s in buf[2205 * 2..].chunks_exact(2).skip(1) {
+                let now = s[0] >= 0.0;
+                if now != prev {
+                    z += 1;
+                }
+                prev = now;
+            }
+            z
+        };
+        let peak = |buf: &[f32]| buf.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+
+        let dry = render(0, 84);
+        let kls = render(50, 84);
+        let (z_dry, z_kls) = (zcr(&dry), zcr(&kls));
+        assert!(z_dry > 0 && z_kls > 0, "render silent");
+        assert!(
+            z_kls < z_dry,
+            "KLS did not darken C6: zcr {z_kls} vs dry {z_dry}"
+        );
+        // Carrier volume survives: the KLS version stays clearly audible.
+        let (p_dry, p_kls) = (peak(&dry), peak(&kls));
+        assert!(p_kls > 0.01, "KLS silenced C6: peak {p_kls}");
+        assert!(p_kls > p_dry * 0.5, "KLS crushed C6 volume: {p_kls} vs {p_dry}");
+
+        // Below the hinge the curve is inert: at C4 (offset = 60 − 43 − 17 = 0)
+        // depth 0 and depth 50 render byte-identically.
+        assert_eq!(render(0, 60), render(50, 60), "KLS leaked below the breakpoint hinge");
+    }
+
+    #[test]
     fn set_patch_live_swaps() {
         let mut e = Engine::new(Patch::default());
         let mut p2 = audible_patch();

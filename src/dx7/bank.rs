@@ -17,12 +17,15 @@
 //! * all six operators contribute in every voice — no silent operators;
 //! * primary modulator indices run hot (level1 74..=94 on the bright members)
 //!   so the bank is not a cluster of mellow two-op voices;
-//! * decays are two-stage (a fast D1 into a slower D2) wherever a decay
-//!   exists;
+//! * decays are two-stage with a real sustain knee wherever a decay exists:
+//!   stage 1 drops the fundamental carrier ~12..18 dB at the (fast) rate2
+//!   into a level2 knee of 56..70, stage 2 sings the knee down to level3 = 0
+//!   at a slower rate3;
 //! * bright sub-families carry keyboard level scaling roll-off (KLS, -LIN or
-//!   -EXP right curve from the breakpoint up) so the top register tames
-//!   instead of aliasing, and percussive sub-families use keyboard rate
-//!   scaling (KRS) so high notes snap faster.
+//!   -EXP right curve from the breakpoint up) on their MODULATORS only, so
+//!   the top register tames instead of aliasing while the carriers keep full
+//!   volume, and percussive sub-families use keyboard rate scaling (KRS) so
+//!   high notes snap faster.
 
 use std::path::{Path, PathBuf};
 
@@ -86,8 +89,9 @@ fn kls(o: OperatorPatch, bp: u8, ld: u8, rd: u8, lc: u8, rc: u8) -> OperatorPatc
 /// name list while each sub-family keeps one coherent topology.
 #[derive(Clone, Copy, PartialEq)]
 enum PianoFam {
-    /// UI 5: carriers OP1/OP3/OP5; OP2 tine modulator (fb), OP4 -> OP3,
-    /// OP6 -> OP5. The classic DX7 tine-topology grand.
+    /// UI 5: carriers OP1/OP3/OP5; OP2 -> OP1, OP4 -> OP3, OP6 -> OP5,
+    /// fb on OP6. Rewired tine topology: OP5 carries the fundamental,
+    /// OP6 the tine feedback modulator, OP1/OP2 the shimmer pair.
     Grand5,
     /// UI 22: carriers OP1/OP3/OP4/OP5; OP2 -> OP1, OP6 -> OP3/4/5 (fb).
     /// Felted/warm grands and the bell-strike pianos.
@@ -147,18 +151,23 @@ fn build_piano(s: &PianoSpec) -> Patch {
             lfo_wave: 4,
             volume: s.vol,
             operators: [
-                // OP1 carrier: fundamental, velocity-driven bite
-                roll(OperatorPatch { rate_scaling: s.krs, ..op(1, 0, W_SINE, [s.att, s.dec, d2, rel], [76, 10, 0, 0], s.kvs) }),
-                // OP2 tine modulator (feedback source): the hammer transient
-                roll(OperatorPatch { rate_scaling: s.krs, ..op(s.mc, s.mf, W_SINE, [s.att.saturating_add(4).min(99), s.dec.saturating_add(6).min(99), d2, rel.saturating_add(2).min(99)], [s.ml, 12, 0, 0], s.kvs.saturating_add(1).min(7)) }),
-                // OP3 carrier 2x: second partial
-                roll(op(2, 0, W_SINE, [s.att.saturating_add(6).min(99), s.dec.saturating_sub(6).max(16), d2.saturating_sub(4).max(12), rel.saturating_sub(2).max(14)], [52, 6, 0, 0], 0)),
+                // OP1 shimmer carrier: glassy top partial (OP2 drives it).
+                // Carriers never carry the KLS roll-off — they keep full
+                // volume so the top register stays audible.
+                op(4, 0, W_SINE, [s.att.saturating_add(10).min(99), s.dec.saturating_sub(10).max(14), d2.saturating_sub(6).max(10), rel.saturating_sub(4).max(12)], [34, 27, 0, 0], 0),
+                // OP2 shimmer modulator -> OP1
+                roll(op(5, 0, W_SINE, [s.att.saturating_add(12).min(99), s.dec.saturating_sub(6).max(14), d2.saturating_sub(4).max(10), rel.saturating_sub(2).max(14)], [48, 30, 0, 0], 0)),
+                // OP3 carrier 2x: second partial, proportional knee
+                op(2, 0, W_SINE, [s.att.saturating_add(6).min(99), s.dec.saturating_sub(6).max(16), d2.saturating_sub(4).max(12), rel.saturating_sub(2).max(14)], [52, 45, 0, 0], 0),
                 // OP4 modulator -> OP3: upper structure
                 roll(op(3, 0, W_SINE, [s.att.saturating_add(8).min(99), s.dec.saturating_sub(2).max(16), d2.saturating_sub(2).max(12), rel.max(16)], [62, 8, 0, 0], 0)),
-                // OP5 carrier 4x: shimmer partial
-                roll(op(4, 0, W_SINE, [s.att.saturating_add(10).min(99), s.dec.saturating_sub(10).max(14), d2.saturating_sub(6).max(10), rel.saturating_sub(4).max(12)], [34, 4, 0, 0], 0)),
-                // OP6 shimmer modulator -> OP5: glassy top
-                roll(op(5, 0, W_SINE, [s.att.saturating_add(12).min(99), s.dec.saturating_sub(6).max(14), d2.saturating_sub(4).max(10), rel.saturating_sub(2).max(14)], [48, 6, 0, 0], 0)),
+                // OP5 fundamental carrier: the body, velocity-driven bite.
+                // Two-stage decay: fast D1 drops ~12..18 dB into the level2
+                // sustain knee, slow D2 sings it down to level3 = 0.
+                OperatorPatch { rate_scaling: s.krs, ..op(1, 0, W_SINE, [s.att, s.dec, d2, rel], [76, 62, 0, 0], s.kvs) },
+                // OP6 tine feedback modulator — UI 5's fb source — -> OP5:
+                // the hammer transient rides on the fundamental.
+                roll(OperatorPatch { rate_scaling: s.krs, ..op(s.mc, s.mf, W_SINE, [s.att.saturating_add(4).min(99), s.dec.saturating_add(6).min(99), d2, rel.saturating_add(2).min(99)], [s.ml, 12, 0, 0], s.kvs.saturating_add(1).min(7)) }),
             ],
         },
         PianoFam::Warm22 => {
@@ -177,16 +186,17 @@ fn build_piano(s: &PianoSpec) -> Patch {
                 lfo_wave: 4,
                 volume: s.vol,
                 operators: [
-                    // OP1 carrier: fundamental (or strike tone)
-                    roll(OperatorPatch { rate_scaling: s.krs, ..op(1, 0, W_SINE, [s.att, s.dec, d2, rel], [if strike { 76 } else { 74 }, if strike { 6 } else { 9 }, 0, 0], s.kvs) }),
+                    // OP1 carrier: fundamental (or strike tone), two-stage
+                    // knee at level2; no KLS roll-off on carriers.
+                    OperatorPatch { rate_scaling: s.krs, ..op(1, 0, W_SINE, [s.att, s.dec, d2, rel], [if strike { 76 } else { 74 }, if strike { 62 } else { 60 }, 0, 0], s.kvs) },
                     // OP2 tine/strike modulator -> OP1
                     roll(op(s.mc, s.mf, W_SINE, [s.att.saturating_add(4).min(99), s.dec.saturating_add(if strike { 8 } else { 5 }).min(99), d2, rel.saturating_add(2).min(99)], [s.ml, if strike { 8 } else { 10 }, 0, 0], s.kvs.saturating_add(1).min(7))),
                     // OP3 carrier: 2x fine 37 for strike inharmonicity, plain 2x warm
-                    roll(op(2, if strike { 37 } else { 0 }, W_SINE, [s.att.saturating_add(6).min(99), s.dec.saturating_sub(6).max(12), d2.saturating_sub(4).max(10), rel.saturating_sub(2).max(12)], [46, 5, 0, 0], 0)),
+                    op(2, if strike { 37 } else { 0 }, W_SINE, [s.att.saturating_add(6).min(99), s.dec.saturating_sub(6).max(12), d2.saturating_sub(4).max(10), rel.saturating_sub(2).max(12)], [46, 39, 0, 0], 0),
                     // OP4 carrier 3x (fine 90 = 3.9x when striking)
-                    roll(op(3, if strike { 90 } else { 0 }, W_SINE, [s.att.saturating_add(8).min(99), s.dec.saturating_sub(8).max(10), d2.saturating_sub(6).max(8), rel.saturating_sub(4).max(10)], [if strike { 38 } else { 40 }, 4, 0, 0], 0)),
+                    op(3, if strike { 90 } else { 0 }, W_SINE, [s.att.saturating_add(8).min(99), s.dec.saturating_sub(8).max(10), d2.saturating_sub(6).max(8), rel.saturating_sub(4).max(10)], [if strike { 38 } else { 40 }, if strike { 31 } else { 33 }, 0, 0], 0),
                     // OP5 carrier 1x fine 40/41: beating unison partial
-                    roll(op(1, if strike { 41 } else { 40 }, W_SINE, [s.att.saturating_add(10).min(99), s.dec.saturating_sub(10).max(10), d2.saturating_sub(8).max(8), rel.saturating_sub(6).max(8)], [34, 4, 0, 0], 0)),
+                    op(1, if strike { 41 } else { 40 }, W_SINE, [s.att.saturating_add(10).min(99), s.dec.saturating_sub(10).max(10), d2.saturating_sub(8).max(8), rel.saturating_sub(6).max(8)], [34, 27, 0, 0], 0),
                     // OP6 shimmer modulator -> upper carriers, feedback source
                     roll(op(if strike { 7 } else { 5 }, if strike { 30 } else { 0 }, W_SINE, [s.att.saturating_add(12).min(99), s.dec.saturating_sub(4).max(12), d2.saturating_sub(2).max(8), rel.max(14)], [if strike { 58 } else { 44 }, if strike { 6 } else { 5 }, 0, 0], 0)),
                 ],
@@ -204,12 +214,12 @@ fn build_piano(s: &PianoSpec) -> Patch {
             lfo_wave: 4,
             volume: s.vol,
             operators: [
-                // OP1 carrier: fundamental
-                roll(OperatorPatch { rate_scaling: s.krs.saturating_add(1).min(7), ..op(1, 0, W_SINE, [s.att, s.dec, d2, rel], [75, 8, 0, 0], s.kvs) }),
+                // OP1 carrier: fundamental, two-stage knee; no carrier roll-off
+                OperatorPatch { rate_scaling: s.krs.saturating_add(1).min(7), ..op(1, 0, W_SINE, [s.att, s.dec, d2, rel], [75, 61, 0, 0], s.kvs) },
                 // OP2 hammer modulator with feedback: the bite
                 roll(op(s.mc, s.mf, W_SINE, [s.att.saturating_add(4).min(99), s.dec.saturating_add(6).min(99), d2, rel.saturating_add(2).min(99)], [s.ml, 10, 0, 0], s.kvs.saturating_add(1).min(7))),
-                // OP3 carrier 2x
-                roll(op(2, 0, W_SINE, [s.att.saturating_add(6).min(99), s.dec.saturating_sub(6).max(14), d2.saturating_sub(4).max(10), rel.saturating_sub(2).max(12)], [48, 5, 0, 0], 0)),
+                // OP3 carrier 2x, proportional knee
+                op(2, 0, W_SINE, [s.att.saturating_add(6).min(99), s.dec.saturating_sub(6).max(14), d2.saturating_sub(4).max(10), rel.saturating_sub(2).max(12)], [48, 41, 0, 0], 0),
                 // OP4 modulator -> OP3: 4x upper structure
                 roll(op(4, 0, W_SINE, [s.att.saturating_add(8).min(99), s.dec.saturating_sub(2).max(14), d2.saturating_sub(2).max(10), rel.max(14)], [56, 6, 0, 0], 0)),
                 // OP5 modulator -> OP4: 2x fine shimmer
@@ -230,17 +240,18 @@ fn build_piano(s: &PianoSpec) -> Patch {
             lfo_wave: 4,
             volume: s.vol,
             operators: [
-                // OP1 carrier: tine fundamental
-                roll(OperatorPatch { rate_scaling: s.krs.saturating_add(1).min(7), ..op(1, 0, W_SINE, [s.att, s.dec, d2, rel], [78, 9, 0, 0], s.kvs) }),
+                // OP1 carrier: tine fundamental, two-stage knee; no carrier
+                // roll-off (the KLS belongs to the modulators only)
+                OperatorPatch { rate_scaling: s.krs.saturating_add(1).min(7), ..op(1, 0, W_SINE, [s.att, s.dec, d2, rel], [78, 64, 0, 0], s.kvs) },
                 // OP2 tine modulator: hot CP-80 ratio
                 roll(op(s.mc, s.mf, W_SINE, [s.att.saturating_add(4).min(99), s.dec.saturating_add(6).min(99), d2, rel.saturating_add(2).min(99)], [s.ml, 11, 0, 0], s.kvs.saturating_add(1).min(7))),
-                // OP3 carrier 4x: metallic upper
-                roll(op(4, 0, W_SINE, [s.att.saturating_add(6).min(99), s.dec.saturating_sub(6).max(14), d2.saturating_sub(4).max(10), rel.saturating_sub(2).max(12)], [54, 6, 0, 0], 0)),
+                // OP3 carrier 4x: metallic upper, proportional knee
+                op(4, 0, W_SINE, [s.att.saturating_add(6).min(99), s.dec.saturating_sub(6).max(14), d2.saturating_sub(4).max(10), rel.saturating_sub(2).max(12)], [54, 47, 0, 0], 0),
                 // OP4 modulator -> OP3: inharmonic clang
                 roll(op(6, 0, W_SINE, [s.att.saturating_add(8).min(99), s.dec.saturating_sub(2).max(14), d2.saturating_sub(2).max(10), rel.max(14)], [64, 7, 0, 0], 0)),
                 // OP5 modulator -> OP3: 9x shimmer
                 roll(op(9, 0, W_SINE, [s.att.saturating_add(10).min(99), s.dec.saturating_sub(6).max(12), d2.saturating_sub(4).max(8), rel.saturating_sub(2).max(12)], [52, 6, 0, 0], 0)),
-                // OP6 modulator -> OP5: top glass
+                // OP6 modulator -> OP5, feedback source: top glass
                 roll(op(11, 0, W_SINE, [s.att.saturating_add(12).min(99), s.dec.saturating_sub(4).max(12), d2.saturating_sub(2).max(8), rel.max(12)], [56, 6, 0, 0], 0)),
             ],
         },
@@ -257,16 +268,16 @@ fn piano_bank() -> Vec<Patch> {
         PianoSpec { name: "BRIGHT GRAND", fam: PianoFam::Grand5, mc: 3, mf: 50, ml: 88, att: 78, dec: 54, krs: 4, kls_rd: 30, kls_rc: 1, kvs: 6, vol: 84, strike: false },
         PianoSpec { name: "FELT GRAND", fam: PianoFam::Warm22, mc: 3, mf: 0, ml: 55, att: 60, dec: 36, krs: 2, kls_rd: 0, kls_rc: 0, kvs: 3, vol: 72, strike: false },
         PianoSpec { name: "ROOM GRAND", fam: PianoFam::Warm22, mc: 3, mf: 20, ml: 60, att: 68, dec: 50, krs: 2, kls_rd: 0, kls_rc: 0, kvs: 4, vol: 74, strike: false },
-        PianoSpec { name: "CINEMATIC PIANO", fam: PianoFam::Warm22, mc: 3, mf: 0, ml: 66, att: 70, dec: 62, krs: 2, kls_rd: 0, kls_rc: 0, kvs: 5, vol: 78, strike: false },
+        PianoSpec { name: "CINEMATIC PIANO", fam: PianoFam::Warm22, mc: 3, mf: 0, ml: 66, att: 70, dec: 40, krs: 2, kls_rd: 0, kls_rc: 0, kvs: 5, vol: 78, strike: false },
         PianoSpec { name: "DARK PIANO", fam: PianoFam::Warm22, mc: 2, mf: 71, ml: 58, att: 64, dec: 42, krs: 2, kls_rd: 0, kls_rc: 0, kvs: 3, vol: 74, strike: false },
         PianoSpec { name: "SHIMMER PIANO", fam: PianoFam::Grand5, mc: 3, mf: 50, ml: 84, att: 72, dec: 46, krs: 4, kls_rd: 26, kls_rc: 1, kvs: 5, vol: 78, strike: false },
         // UI 2 uprights
-        PianoSpec { name: "UPRIGHT 1", fam: PianoFam::Upright2, mc: 3, mf: 50, ml: 80, att: 74, dec: 38, krs: 3, kls_rd: 0, kls_rc: 0, kvs: 4, vol: 74, strike: false },
-        PianoSpec { name: "UPRIGHT 2", fam: PianoFam::Upright2, mc: 3, mf: 50, ml: 76, att: 72, dec: 34, krs: 3, kls_rd: 0, kls_rc: 0, kvs: 4, vol: 72, strike: false },
+        PianoSpec { name: "UPRIGHT 1", fam: PianoFam::Upright2, mc: 3, mf: 50, ml: 80, att: 74, dec: 60, krs: 3, kls_rd: 0, kls_rc: 0, kvs: 4, vol: 74, strike: false },
+        PianoSpec { name: "UPRIGHT 2", fam: PianoFam::Upright2, mc: 3, mf: 50, ml: 76, att: 72, dec: 64, krs: 3, kls_rd: 0, kls_rc: 0, kvs: 4, vol: 72, strike: false },
         PianoSpec { name: "UPRIGHT WARM", fam: PianoFam::Warm22, mc: 3, mf: 20, ml: 60, att: 68, dec: 36, krs: 2, kls_rd: 0, kls_rc: 0, kvs: 3, vol: 72, strike: false },
         PianoSpec { name: "FELT UPRIGHT", fam: PianoFam::Warm22, mc: 3, mf: 0, ml: 54, att: 64, dec: 30, krs: 2, kls_rd: 0, kls_rc: 0, kvs: 3, vol: 70, strike: false },
-        PianoSpec { name: "STUDIO UPRIGHT", fam: PianoFam::Upright2, mc: 3, mf: 20, ml: 82, att: 76, dec: 40, krs: 3, kls_rd: 0, kls_rc: 0, kvs: 5, vol: 76, strike: false },
-        PianoSpec { name: "MUTED UPRIGHT", fam: PianoFam::Upright2, mc: 2, mf: 59, ml: 74, att: 70, dec: 32, krs: 3, kls_rd: 0, kls_rc: 0, kvs: 3, vol: 70, strike: false },
+        PianoSpec { name: "STUDIO UPRIGHT", fam: PianoFam::Upright2, mc: 3, mf: 20, ml: 82, att: 76, dec: 58, krs: 3, kls_rd: 0, kls_rc: 0, kvs: 5, vol: 76, strike: false },
+        PianoSpec { name: "MUTED UPRIGHT", fam: PianoFam::Upright2, mc: 2, mf: 59, ml: 74, att: 70, dec: 68, krs: 3, kls_rd: 0, kls_rc: 0, kvs: 3, vol: 70, strike: false },
         // UI 7 metallic family
         PianoSpec { name: "PREPARED PIANO", fam: PianoFam::Cp7, mc: 7, mf: 37, ml: 84, att: 74, dec: 44, krs: 3, kls_rd: 0, kls_rc: 0, kvs: 5, vol: 78, strike: false },
         PianoSpec { name: "HYBRID PIANO", fam: PianoFam::Cp7, mc: 3, mf: 50, ml: 80, att: 74, dec: 48, krs: 3, kls_rd: 0, kls_rc: 0, kvs: 5, vol: 78, strike: false },
@@ -276,7 +287,7 @@ fn piano_bank() -> Vec<Patch> {
         PianoSpec { name: "TOY PIANO", fam: PianoFam::Warm22, mc: 5, mf: 0, ml: 84, att: 82, dec: 40, krs: 4, kls_rd: 30, kls_rc: 0, kvs: 6, vol: 76, strike: true },
         // Back to the grand family for the tail names
         PianoSpec { name: "SALOON PIANO", fam: PianoFam::Grand5, mc: 3, mf: 50, ml: 76, att: 70, dec: 42, krs: 3, kls_rd: 0, kls_rc: 0, kvs: 4, vol: 74, strike: false },
-        PianoSpec { name: "HALL PIANO", fam: PianoFam::Grand5, mc: 3, mf: 50, ml: 80, att: 72, dec: 56, krs: 3, kls_rd: 0, kls_rc: 0, kvs: 5, vol: 78, strike: false },
+        PianoSpec { name: "HALL PIANO", fam: PianoFam::Grand5, mc: 3, mf: 50, ml: 80, att: 72, dec: 40, krs: 3, kls_rd: 0, kls_rc: 0, kvs: 5, vol: 78, strike: false },
         PianoSpec { name: "LOW GRAND", fam: PianoFam::Grand5, mc: 3, mf: 50, ml: 74, att: 68, dec: 46, krs: 2, kls_rd: 0, kls_rc: 0, kvs: 4, vol: 76, strike: false },
         PianoSpec { name: "SPARKLE GRAND", fam: PianoFam::Cp7, mc: 2, mf: 84, ml: 88, att: 74, dec: 48, krs: 4, kls_rd: 34, kls_rc: 0, kvs: 6, vol: 80, strike: false },
         PianoSpec { name: "DREAM PIANO", fam: PianoFam::Grand5, mc: 2, mf: 71, ml: 78, att: 62, dec: 52, krs: 2, kls_rd: 22, kls_rc: 1, kvs: 4, vol: 74, strike: false },
@@ -303,10 +314,13 @@ struct EpSpec {
     mc: u8,
     mf: u8,
     ml: u8,
-    /// Modulator waveform: sine for classic tines, square for buzzy clav.
+    /// Modulator waveform: sine for classic tines, square for buzzy clav
+    /// and Wurlitzer reed voices.
     mw: u8,
     att: u8,
     dec: u8,
+    /// Suitcase/tine family member: runs the hotter, shorter recipe.
+    suitcase: bool,
     /// Tremolo depth (LFO AMD) — tines and suitcase bodies love it.
     amd: u8,
     pmd: u8,
@@ -321,15 +335,20 @@ struct EpSpec {
 }
 
 fn build_ep(s: &EpSpec) -> Patch {
-    let d2 = s.dec.saturating_sub(16).max(12);
+    // Stage 2 of the two-stage decay must stay genuinely slow so the sustain
+    // knee (level2 56..70) is still ringing at 350..450 ms even for the fast
+    // 68..80 rate2 members — cap it instead of tracking dec.
+    let d2 = s.dec.saturating_sub(16).min(32).max(12);
     let rel = s.dec.saturating_sub(8).max(14);
     let roll = |o: OperatorPatch| roll_or(o, s.kls_rd, s.kls_rc);
     match s.fam {
         EpFam::Tine5 => {
-            // UI 5 tine stack: OP1/OP3/OP5 carriers, OP2 tine (fb), OP4 -> OP3,
-            // OP6 -> OP5. Suitcase members run the same topology hotter and
-            // shorter; tremolo lands on the carriers via AMD.
-            let suitcase = s.dec <= 34;
+            // UI 5 tine stack, rewired per the audit: OP5 is the fundamental
+            // carrier, OP6 the tine feedback modulator (the algorithm's fb
+            // source), OP1/OP2 the shimmer pair. Carriers never carry the KLS
+            // roll-off — it lands on the modulators only, so the top register
+            // tames in brightness without losing volume.
+            let suitcase = s.suitcase;
             Patch {
                 name: s.name.into(),
                 group: "e.piano".into(),
@@ -342,18 +361,19 @@ fn build_ep(s: &EpSpec) -> Patch {
                 lfo_wave: 4,
                 volume: s.vol,
                 operators: [
-                    // OP1 carrier: tine fundamental, tremolo-sensitive
-                    roll(OperatorPatch { rate_scaling: s.krs, ams: if s.amd > 0 { 2 } else { 0 }, ..op(1, 0, W_SINE, [s.att, s.dec, d2, rel], [if suitcase { 78 } else { 76 }, if suitcase { 6 } else { 8 }, 0, 0], s.kvs) }),
-                    // OP2 tine modulator (feedback source): the bell
-                    roll(OperatorPatch { rate_scaling: s.krs, ..op(s.mc, s.mf, W_SINE, [s.att.saturating_add(4).min(99), s.dec.saturating_add(6).min(99), d2, rel.saturating_add(2).min(99)], [s.ml, if suitcase { 8 } else { 10 }, 0, 0], s.kvs.saturating_add(1).min(7)) }),
-                    // OP3 carrier 2x: second tine partial
-                    roll(op(2, 0, W_SINE, [s.att.saturating_add(6).min(99), s.dec.saturating_sub(6).max(14), d2.saturating_sub(4).max(10), rel.saturating_sub(2).max(12)], [if suitcase { 56 } else { 50 }, 6, 0, 0], 0)),
+                    // OP1 shimmer carrier: glass partial (OP2 drives it)
+                    op(4, 0, W_SINE, [s.att.saturating_add(10).min(99), s.dec.saturating_sub(10).max(12), d2.saturating_sub(6).max(8), rel.saturating_sub(4).max(10)], [if suitcase { 40 } else { 34 }, if suitcase { 33 } else { 27 }, 0, 0], 0),
+                    // OP2 shimmer modulator -> OP1
+                    roll(op(5, 0, W_SINE, [s.att.saturating_add(12).min(99), s.dec.saturating_sub(6).max(12), d2.saturating_sub(4).max(8), rel.saturating_sub(2).max(12)], [if suitcase { 54 } else { 46 }, 12, 0, 0], 0)),
+                    // OP3 carrier 2x: second tine partial, proportional knee
+                    op(2, 0, W_SINE, [s.att.saturating_add(6).min(99), s.dec.saturating_sub(6).max(14), d2.saturating_sub(4).max(10), rel.saturating_sub(2).max(12)], [if suitcase { 56 } else { 50 }, if suitcase { 49 } else { 43 }, 0, 0], 0),
                     // OP4 modulator -> OP3: upper structure
-                    roll(op(3, 0, W_SINE, [s.att.saturating_add(8).min(99), s.dec.saturating_sub(2).max(14), d2.saturating_sub(2).max(10), rel.max(14)], [if suitcase { 66 } else { 58 }, 7, 0, 0], 0)),
-                    // OP5 carrier 4x: glass partial
-                    roll(op(4, 0, W_SINE, [s.att.saturating_add(10).min(99), s.dec.saturating_sub(10).max(12), d2.saturating_sub(6).max(8), rel.saturating_sub(4).max(10)], [if suitcase { 40 } else { 34 }, 4, 0, 0], 0)),
-                    // OP6 shimmer modulator -> OP5
-                    roll(op(5, 0, W_SINE, [s.att.saturating_add(12).min(99), s.dec.saturating_sub(6).max(12), d2.saturating_sub(4).max(8), rel.saturating_sub(2).max(12)], [if suitcase { 54 } else { 46 }, 5, 0, 0], 0)),
+                    roll(op(3, 0, W_SINE, [s.att.saturating_add(8).min(99), s.dec.saturating_sub(2).max(14), d2.saturating_sub(2).max(10), rel.max(14)], [if suitcase { 66 } else { 58 }, 14, 0, 0], 0)),
+                    // OP5 fundamental carrier: tine body, tremolo-sensitive,
+                    // two-stage decay into the sustain knee
+                    OperatorPatch { rate_scaling: s.krs, ams: if s.amd > 0 { 2 } else { 0 }, ..op(1, 0, W_SINE, [s.att, s.dec, d2, rel], [if suitcase { 78 } else { 76 }, if suitcase { 64 } else { 62 }, 0, 0], s.kvs) },
+                    // OP6 tine feedback modulator (fb source) -> OP5: the bell
+                    roll(OperatorPatch { rate_scaling: s.krs, ..op(s.mc, s.mf, W_SINE, [s.att.saturating_add(4).min(99), s.dec.saturating_add(6).min(99), d2, rel.saturating_add(2).min(99)], [s.ml, if suitcase { 8 } else { 10 }, 0, 0], s.kvs.saturating_add(1).min(7)) }),
                 ],
             }
         }
@@ -373,9 +393,11 @@ fn build_ep(s: &EpSpec) -> Patch {
                 lfo_wave: 4,
                 volume: s.vol,
                 operators: [
-                    roll(OperatorPatch { rate_scaling: s.krs, ..op(1, 0, s.mw, [s.att, s.dec, d2, rel], [76, 7, 0, 0], s.kvs) }),
+                    // OP1 carrier: reed fundamental, two-stage knee; the square
+                    // reed buzz comes from the OP2 feedback modulator
+                    OperatorPatch { rate_scaling: s.krs, ..op(1, 0, s.mw, [s.att, s.dec, d2, rel], [76, 62, 0, 0], s.kvs) },
                     roll(op(s.mc, s.mf, s.mw, [s.att.saturating_add(4).min(99), s.dec.saturating_add(6).min(99), d2, rel.saturating_add(2).min(99)], [s.ml, 9, 0, 0], s.kvs.saturating_add(1).min(7))),
-                    roll(op(2, 0, W_SINE, [s.att.saturating_add(6).min(99), s.dec.saturating_sub(6).max(14), d2.saturating_sub(4).max(10), rel.saturating_sub(2).max(12)], [48, 5, 0, 0], 0)),
+                    op(2, 0, W_SINE, [s.att.saturating_add(6).min(99), s.dec.saturating_sub(6).max(14), d2.saturating_sub(4).max(10), rel.saturating_sub(2).max(12)], [48, 41, 0, 0], 0),
                     roll(op(4, 0, s.mw, [s.att.saturating_add(8).min(99), s.dec.saturating_sub(2).max(14), d2.saturating_sub(2).max(10), rel.max(14)], [58, 6, 0, 0], 0)),
                     roll(op(2, 50, s.mw, [s.att.saturating_add(10).min(99), s.dec.saturating_sub(6).max(12), d2.saturating_sub(4).max(8), rel.saturating_sub(2).max(12)], [42, 4, 0, 0], 0)),
                     roll(op(7, 0, s.mw, [s.att.saturating_add(12).min(99), s.dec.saturating_sub(4).max(12), d2.saturating_sub(2).max(8), rel.max(12)], [38, 4, 0, 0], 0)),
@@ -397,9 +419,10 @@ fn build_ep(s: &EpSpec) -> Patch {
                 lfo_wave: 4,
                 volume: s.vol,
                 operators: [
-                    roll(OperatorPatch { rate_scaling: s.krs, ..op(1, 0, W_SINE, [s.att, s.dec, d2, rel], [77, 7, 0, 0], s.kvs) }),
+                    // OP1 carrier: clav fundamental, two-stage knee
+                    OperatorPatch { rate_scaling: s.krs, ..op(1, 0, W_SINE, [s.att, s.dec, d2, rel], [77, 63, 0, 0], s.kvs) },
                     roll(op(s.mc, s.mf, W_SQUARE, [s.att.saturating_add(3).min(99), s.dec.saturating_add(5).min(99), d2, rel.saturating_add(2).min(99)], [s.ml, 9, 0, 0], s.kvs.saturating_add(1).min(7))),
-                    roll(op(2, 0, W_SINE, [s.att.saturating_add(6).min(99), s.dec.saturating_sub(6).max(14), d2.saturating_sub(4).max(10), rel.saturating_sub(2).max(12)], [50, 5, 0, 0], 0)),
+                    op(2, 0, W_SINE, [s.att.saturating_add(6).min(99), s.dec.saturating_sub(6).max(14), d2.saturating_sub(4).max(10), rel.saturating_sub(2).max(12)], [50, 43, 0, 0], 0),
                     roll(op(4, 0, W_SQUARE, [s.att.saturating_add(8).min(99), s.dec.saturating_sub(2).max(14), d2.saturating_sub(2).max(10), rel.max(14)], [62, 6, 0, 0], 0)),
                     roll(op(3, 0, W_SQUARE, [s.att.saturating_add(10).min(99), s.dec.saturating_sub(6).max(12), d2.saturating_sub(4).max(8), rel.saturating_sub(2).max(12)], [46, 4, 0, 0], 0)),
                     roll(op(6, 30, W_SQUARE, [s.att.saturating_add(12).min(99), s.dec.saturating_sub(4).max(12), d2.saturating_sub(2).max(8), rel.max(12)], [42, 4, 0, 0], 0)),
@@ -421,9 +444,10 @@ fn build_ep(s: &EpSpec) -> Patch {
                 lfo_wave: 4,
                 volume: s.vol,
                 operators: [
-                    roll(OperatorPatch { rate_scaling: s.krs, ..op(1, 0, W_SINE, [s.att, s.dec, d2, rel], [78, 6, 0, 0], s.kvs) }),
+                    // OP1 carrier: quill fundamental, two-stage knee
+                    OperatorPatch { rate_scaling: s.krs, ..op(1, 0, W_SINE, [s.att, s.dec, d2, rel], [78, 64, 0, 0], s.kvs) },
                     roll(op(s.mc, s.mf, W_SINE, [s.att.saturating_add(3).min(99), s.dec.saturating_add(5).min(99), d2, rel.saturating_add(2).min(99)], [s.ml, 8, 0, 0], s.kvs.saturating_add(1).min(7))),
-                    roll(op(4, 0, W_SINE, [s.att.saturating_add(6).min(99), s.dec.saturating_sub(6).max(14), d2.saturating_sub(4).max(10), rel.saturating_sub(2).max(12)], [56, 6, 0, 0], 0)),
+                    op(4, 0, W_SINE, [s.att.saturating_add(6).min(99), s.dec.saturating_sub(6).max(14), d2.saturating_sub(4).max(10), rel.saturating_sub(2).max(12)], [56, 49, 0, 0], 0),
                     roll(op(6, 20, W_SINE, [s.att.saturating_add(8).min(99), s.dec.saturating_sub(2).max(14), d2.saturating_sub(2).max(10), rel.max(14)], [66, 7, 0, 0], 0)),
                     roll(op(9, 0, W_SINE, [s.att.saturating_add(10).min(99), s.dec.saturating_sub(6).max(12), d2.saturating_sub(4).max(8), rel.saturating_sub(2).max(12)], [54, 5, 0, 0], 0)),
                     roll(op(11, 40, W_SINE, [s.att.saturating_add(12).min(99), s.dec.saturating_sub(4).max(12), d2.saturating_sub(2).max(8), rel.max(12)], [58, 6, 0, 0], 0)),
@@ -445,7 +469,8 @@ fn build_ep(s: &EpSpec) -> Patch {
                 lfo_wave: 4,
                 volume: s.vol,
                 operators: [
-                    roll(OperatorPatch { rate_scaling: s.krs, ..op(1, 0, W_SINE, [s.att, s.dec, d2, rel], [77, 8, 0, 0], s.kvs) }),
+                    // OP1 carrier (UI 16's only carrier): two-stage knee
+                    OperatorPatch { rate_scaling: s.krs, ..op(1, 0, W_SINE, [s.att, s.dec, d2, rel], [77, 63, 0, 0], s.kvs) },
                     roll(op(s.mc, s.mf, W_SINE, [s.att.saturating_add(2).min(99), s.dec.saturating_add(4).min(99), d2, rel.saturating_add(2).min(99)], [s.ml, 9, 0, 0], s.kvs.saturating_add(1).min(7))),
                     roll(op(1, 0, W_SINE, [s.att.saturating_add(4).min(99), s.dec.saturating_add(6).min(99), d2.saturating_sub(2).max(10), rel.saturating_add(4).min(99)], [52, 6, 0, 0], 0)),
                     roll(op(4, 0, W_SINE, [s.att.saturating_add(6).min(99), s.dec.saturating_add(8).min(99), d2.saturating_sub(4).max(8), rel.saturating_add(6).min(99)], [48, 5, 0, 0], 0)),
@@ -461,31 +486,31 @@ fn epiano_bank() -> Vec<Patch> {
     let mut bank: Vec<Patch> = Vec::with_capacity(26);
     bank.push(PRESETS[0].clone()); // E.PIANO 1 (legacy)
     const SPECS: [EpSpec; 25] = [
-        EpSpec { name: "CHORUS_E_PIANO", fam: EpFam::Tine5, mc: 3, mf: 50, ml: 80, mw: 1, att: 74, dec: 40, amd: 12, pmd: 4, speed: 30, delay: 8, fb: 3, krs: 3, kls_rd: 0, kls_rc: 0, kvs: 5, vol: 76 },
-        EpSpec { name: "TREMOLO_E_PIANO", fam: EpFam::Tine5, mc: 3, mf: 50, ml: 78, mw: 1, att: 72, dec: 38, amd: 20, pmd: 0, speed: 42, delay: 0, fb: 3, krs: 3, kls_rd: 0, kls_rc: 0, kvs: 5, vol: 74 },
-        EpSpec { name: "WARM_E_PIANO", fam: EpFam::Tine5, mc: 3, mf: 20, ml: 74, mw: 1, att: 70, dec: 42, amd: 0, pmd: 5, speed: 26, delay: 12, fb: 2, krs: 2, kls_rd: 0, kls_rc: 0, kvs: 4, vol: 74 },
-        EpSpec { name: "BELL_E_PIANO", fam: EpFam::Wurl2, mc: 14, mf: 0, ml: 86, mw: 1, att: 78, dec: 36, amd: 0, pmd: 3, speed: 28, delay: 6, fb: 4, krs: 4, kls_rd: 0, kls_rc: 0, kvs: 5, vol: 78 },
-        EpSpec { name: "TWANG_E_PIANO", fam: EpFam::Tine5, mc: 5, mf: 0, ml: 84, mw: 1, att: 76, dec: 34, amd: 8, pmd: 6, speed: 34, delay: 4, fb: 4, krs: 4, kls_rd: 24, kls_rc: 1, kvs: 6, vol: 78 },
-        EpSpec { name: "CLAVINET", fam: EpFam::Clav1, mc: 2, mf: 0, ml: 88, mw: 1, att: 82, dec: 30, amd: 0, pmd: 0, speed: 30, delay: 0, fb: 5, krs: 4, kls_rd: 0, kls_rc: 0, kvs: 6, vol: 76 },
-        EpSpec { name: "SUITCASE_EP", fam: EpFam::Tine5, mc: 3, mf: 50, ml: 82, mw: 1, att: 76, dec: 32, amd: 10, pmd: 3, speed: 32, delay: 6, fb: 3, krs: 3, kls_rd: 0, kls_rc: 0, kvs: 5, vol: 74 },
-        EpSpec { name: "SWEEP_EP", fam: EpFam::Tine5, mc: 3, mf: 30, ml: 84, mw: 1, att: 74, dec: 30, amd: 6, pmd: 8, speed: 36, delay: 10, fb: 4, krs: 4, kls_rd: 26, kls_rc: 1, kvs: 5, vol: 76 },
-        EpSpec { name: "FUNK_EP", fam: EpFam::Wurl2, mc: 2, mf: 50, ml: 84, mw: 1, att: 80, dec: 28, amd: 0, pmd: 2, speed: 30, delay: 0, fb: 6, krs: 5, kls_rd: 0, kls_rc: 0, kvs: 7, vol: 76 },
-        EpSpec { name: "SOFT_EP", fam: EpFam::Tine5, mc: 3, mf: 20, ml: 74, mw: 1, att: 68, dec: 44, amd: 0, pmd: 4, speed: 24, delay: 16, fb: 2, krs: 2, kls_rd: 0, kls_rc: 0, kvs: 4, vol: 72 },
-        EpSpec { name: "HARPSICHORD", fam: EpFam::Hps7, mc: 2, mf: 0, ml: 90, mw: 1, att: 84, dec: 30, amd: 0, pmd: 0, speed: 30, delay: 0, fb: 4, krs: 5, kls_rd: 30, kls_rc: 0, kvs: 6, vol: 76 },
-        EpSpec { name: "VELVET_EP", fam: EpFam::Tine5, mc: 3, mf: 0, ml: 74, mw: 1, att: 66, dec: 42, amd: 0, pmd: 5, speed: 22, delay: 20, fb: 2, krs: 2, kls_rd: 0, kls_rc: 0, kvs: 4, vol: 72 },
-        EpSpec { name: "CRYSTAL_EP", fam: EpFam::Tine5, mc: 3, mf: 50, ml: 86, mw: 1, att: 74, dec: 30, amd: 4, pmd: 6, speed: 30, delay: 12, fb: 4, krs: 4, kls_rd: 28, kls_rc: 1, kvs: 5, vol: 76 },
-        EpSpec { name: "MIDNIGHT_EP", fam: EpFam::Tine5, mc: 2, mf: 71, ml: 78, mw: 1, att: 68, dec: 38, amd: 0, pmd: 7, speed: 24, delay: 18, fb: 3, krs: 3, kls_rd: 0, kls_rc: 0, kvs: 4, vol: 72 },
-        EpSpec { name: "SUNBURST_EP", fam: EpFam::Tine5, mc: 3, mf: 50, ml: 88, mw: 1, att: 76, dec: 30, amd: 8, pmd: 5, speed: 34, delay: 8, fb: 4, krs: 4, kls_rd: 30, kls_rc: 1, kvs: 6, vol: 78 },
-        EpSpec { name: "COSMIC_EP", fam: EpFam::Tower16, mc: 3, mf: 0, ml: 82, mw: 1, att: 70, dec: 44, amd: 0, pmd: 10, speed: 26, delay: 24, fb: 3, krs: 3, kls_rd: 0, kls_rc: 0, kvs: 4, vol: 74 },
-        EpSpec { name: "ROYAL_EP", fam: EpFam::Tine5, mc: 3, mf: 50, ml: 82, mw: 1, att: 74, dec: 40, amd: 0, pmd: 6, speed: 28, delay: 14, fb: 3, krs: 3, kls_rd: 0, kls_rc: 0, kvs: 5, vol: 76 },
-        EpSpec { name: "SILVER_EP", fam: EpFam::Tine5, mc: 3, mf: 30, ml: 80, mw: 1, att: 72, dec: 36, amd: 6, pmd: 4, speed: 32, delay: 10, fb: 3, krs: 4, kls_rd: 22, kls_rc: 1, kvs: 5, vol: 74 },
-        EpSpec { name: "DARK_EP", fam: EpFam::Tine5, mc: 2, mf: 71, ml: 74, mw: 1, att: 66, dec: 40, amd: 0, pmd: 5, speed: 22, delay: 20, fb: 2, krs: 2, kls_rd: 0, kls_rc: 0, kvs: 4, vol: 72 },
-        EpSpec { name: "BRIGHT_EP", fam: EpFam::Tine5, mc: 3, mf: 50, ml: 90, mw: 1, att: 78, dec: 30, amd: 6, pmd: 5, speed: 36, delay: 6, fb: 4, krs: 5, kls_rd: 32, kls_rc: 0, kvs: 6, vol: 78 },
-        EpSpec { name: "FAT_EP", fam: EpFam::Tine5, mc: 3, mf: 20, ml: 86, mw: 1, att: 76, dec: 36, amd: 0, pmd: 8, speed: 28, delay: 12, fb: 4, krs: 4, kls_rd: 0, kls_rc: 0, kvs: 5, vol: 78 },
-        EpSpec { name: "CHIME_EP", fam: EpFam::Tine5, mc: 7, mf: 0, ml: 88, mw: 1, att: 78, dec: 30, amd: 4, pmd: 4, speed: 32, delay: 8, fb: 4, krs: 5, kls_rd: 30, kls_rc: 0, kvs: 6, vol: 76 },
-        EpSpec { name: "GLASS_EP", fam: EpFam::Tine5, mc: 5, mf: 30, ml: 92, mw: 1, att: 78, dec: 28, amd: 0, pmd: 6, speed: 30, delay: 10, fb: 5, krs: 5, kls_rd: 36, kls_rc: 0, kvs: 6, vol: 78 },
-        EpSpec { name: "WOBBLE_EP", fam: EpFam::Tower16, mc: 3, mf: 0, ml: 84, mw: 1, att: 72, dec: 38, amd: 14, pmd: 12, speed: 44, delay: 6, fb: 4, krs: 3, kls_rd: 0, kls_rc: 0, kvs: 5, vol: 76 },
-        EpSpec { name: "TOWER_EP", fam: EpFam::Tower16, mc: 2, mf: 0, ml: 86, mw: 1, att: 74, dec: 42, amd: 0, pmd: 8, speed: 28, delay: 16, fb: 4, krs: 4, kls_rd: 26, kls_rc: 1, kvs: 5, vol: 78 },
+        EpSpec { name: "CHORUS E.PIANO", fam: EpFam::Tine5, mc: 3, mf: 50, ml: 80, mw: 1, att: 74, dec: 40, suitcase: false, amd: 12, pmd: 4, speed: 30, delay: 8, fb: 3, krs: 3, kls_rd: 0, kls_rc: 0, kvs: 5, vol: 76 },
+        EpSpec { name: "TREMOLO E.PIANO", fam: EpFam::Tine5, mc: 3, mf: 50, ml: 78, mw: 1, att: 72, dec: 38, suitcase: false, amd: 20, pmd: 0, speed: 42, delay: 0, fb: 3, krs: 3, kls_rd: 0, kls_rc: 0, kvs: 5, vol: 74 },
+        EpSpec { name: "WARM E.PIANO", fam: EpFam::Tine5, mc: 3, mf: 20, ml: 74, mw: 1, att: 70, dec: 44, suitcase: false, amd: 0, pmd: 5, speed: 26, delay: 12, fb: 2, krs: 2, kls_rd: 0, kls_rc: 0, kvs: 4, vol: 74 },
+        EpSpec { name: "BELL E.PIANO", fam: EpFam::Wurl2, mc: 14, mf: 0, ml: 86, mw: 34, att: 78, dec: 36, suitcase: false, amd: 0, pmd: 3, speed: 28, delay: 6, fb: 4, krs: 4, kls_rd: 0, kls_rc: 0, kvs: 5, vol: 78 },
+        EpSpec { name: "TWANG E.PIANO", fam: EpFam::Tine5, mc: 5, mf: 0, ml: 84, mw: 1, att: 76, dec: 34, suitcase: true, amd: 8, pmd: 6, speed: 34, delay: 4, fb: 4, krs: 4, kls_rd: 24, kls_rc: 1, kvs: 6, vol: 78 },
+        EpSpec { name: "CLAVINET", fam: EpFam::Clav1, mc: 2, mf: 0, ml: 88, mw: 1, att: 82, dec: 74, suitcase: false, amd: 0, pmd: 0, speed: 30, delay: 0, fb: 5, krs: 4, kls_rd: 0, kls_rc: 0, kvs: 6, vol: 76 },
+        EpSpec { name: "SUITCASE EP", fam: EpFam::Tine5, mc: 3, mf: 50, ml: 82, mw: 1, att: 76, dec: 74, suitcase: true, amd: 10, pmd: 3, speed: 32, delay: 6, fb: 3, krs: 3, kls_rd: 0, kls_rc: 0, kvs: 5, vol: 96 },
+        EpSpec { name: "SWEEP EP", fam: EpFam::Tine5, mc: 3, mf: 30, ml: 84, mw: 1, att: 74, dec: 30, suitcase: true, amd: 6, pmd: 8, speed: 36, delay: 10, fb: 4, krs: 4, kls_rd: 26, kls_rc: 1, kvs: 5, vol: 76 },
+        EpSpec { name: "FUNK EP", fam: EpFam::Wurl2, mc: 2, mf: 50, ml: 84, mw: 34, att: 80, dec: 72, suitcase: false, amd: 0, pmd: 2, speed: 30, delay: 0, fb: 6, krs: 5, kls_rd: 0, kls_rc: 0, kvs: 7, vol: 76 },
+        EpSpec { name: "SOFT EP", fam: EpFam::Tine5, mc: 3, mf: 20, ml: 74, mw: 1, att: 68, dec: 44, suitcase: false, amd: 0, pmd: 4, speed: 24, delay: 16, fb: 2, krs: 2, kls_rd: 0, kls_rc: 0, kvs: 4, vol: 72 },
+        EpSpec { name: "HARPSICHORD", fam: EpFam::Hps7, mc: 2, mf: 0, ml: 90, mw: 1, att: 84, dec: 74, suitcase: false, amd: 0, pmd: 0, speed: 30, delay: 0, fb: 4, krs: 5, kls_rd: 30, kls_rc: 0, kvs: 6, vol: 76 },
+        EpSpec { name: "VELVET EP", fam: EpFam::Tine5, mc: 3, mf: 0, ml: 74, mw: 1, att: 66, dec: 42, suitcase: false, amd: 0, pmd: 5, speed: 22, delay: 20, fb: 2, krs: 2, kls_rd: 0, kls_rc: 0, kvs: 4, vol: 72 },
+        EpSpec { name: "CRYSTAL EP", fam: EpFam::Tine5, mc: 3, mf: 50, ml: 86, mw: 1, att: 74, dec: 30, suitcase: true, amd: 4, pmd: 6, speed: 30, delay: 12, fb: 4, krs: 4, kls_rd: 28, kls_rc: 1, kvs: 5, vol: 76 },
+        EpSpec { name: "MIDNIGHT EP", fam: EpFam::Tine5, mc: 2, mf: 71, ml: 78, mw: 1, att: 68, dec: 38, suitcase: false, amd: 0, pmd: 7, speed: 24, delay: 18, fb: 3, krs: 3, kls_rd: 0, kls_rc: 0, kvs: 4, vol: 72 },
+        EpSpec { name: "SUNBURST EP", fam: EpFam::Tine5, mc: 3, mf: 50, ml: 88, mw: 1, att: 76, dec: 30, suitcase: true, amd: 8, pmd: 5, speed: 34, delay: 8, fb: 4, krs: 4, kls_rd: 30, kls_rc: 1, kvs: 6, vol: 78 },
+        EpSpec { name: "COSMIC EP", fam: EpFam::Tower16, mc: 3, mf: 0, ml: 82, mw: 1, att: 70, dec: 44, suitcase: false, amd: 0, pmd: 10, speed: 26, delay: 24, fb: 3, krs: 3, kls_rd: 0, kls_rc: 0, kvs: 4, vol: 74 },
+        EpSpec { name: "ROYAL EP", fam: EpFam::Tine5, mc: 3, mf: 50, ml: 82, mw: 1, att: 74, dec: 40, suitcase: false, amd: 0, pmd: 6, speed: 28, delay: 14, fb: 3, krs: 3, kls_rd: 0, kls_rc: 0, kvs: 5, vol: 76 },
+        EpSpec { name: "SILVER EP", fam: EpFam::Tine5, mc: 3, mf: 30, ml: 80, mw: 1, att: 72, dec: 36, suitcase: false, amd: 6, pmd: 4, speed: 32, delay: 10, fb: 3, krs: 4, kls_rd: 22, kls_rc: 1, kvs: 5, vol: 74 },
+        EpSpec { name: "DARK EP", fam: EpFam::Tine5, mc: 2, mf: 71, ml: 74, mw: 1, att: 66, dec: 40, suitcase: false, amd: 0, pmd: 5, speed: 22, delay: 20, fb: 2, krs: 2, kls_rd: 0, kls_rc: 0, kvs: 4, vol: 72 },
+        EpSpec { name: "BRIGHT EP", fam: EpFam::Tine5, mc: 3, mf: 50, ml: 90, mw: 1, att: 78, dec: 30, suitcase: true, amd: 6, pmd: 5, speed: 36, delay: 6, fb: 4, krs: 5, kls_rd: 32, kls_rc: 0, kvs: 6, vol: 78 },
+        EpSpec { name: "FAT EP", fam: EpFam::Tine5, mc: 3, mf: 20, ml: 86, mw: 1, att: 76, dec: 36, suitcase: false, amd: 0, pmd: 8, speed: 28, delay: 12, fb: 4, krs: 4, kls_rd: 0, kls_rc: 0, kvs: 5, vol: 78 },
+        EpSpec { name: "CHIME EP", fam: EpFam::Tine5, mc: 7, mf: 0, ml: 88, mw: 1, att: 78, dec: 30, suitcase: true, amd: 4, pmd: 4, speed: 32, delay: 8, fb: 4, krs: 5, kls_rd: 30, kls_rc: 0, kvs: 6, vol: 76 },
+        EpSpec { name: "GLASS EP", fam: EpFam::Tine5, mc: 5, mf: 30, ml: 92, mw: 1, att: 78, dec: 28, suitcase: true, amd: 0, pmd: 6, speed: 30, delay: 10, fb: 5, krs: 5, kls_rd: 36, kls_rc: 0, kvs: 6, vol: 78 },
+        EpSpec { name: "WOBBLE EP", fam: EpFam::Tower16, mc: 3, mf: 0, ml: 84, mw: 1, att: 72, dec: 38, suitcase: false, amd: 14, pmd: 12, speed: 44, delay: 6, fb: 4, krs: 3, kls_rd: 0, kls_rc: 0, kvs: 5, vol: 76 },
+        EpSpec { name: "TOWER EP", fam: EpFam::Tower16, mc: 2, mf: 0, ml: 86, mw: 1, att: 74, dec: 42, suitcase: false, amd: 0, pmd: 8, speed: 28, delay: 16, fb: 4, krs: 4, kls_rd: 26, kls_rc: 1, kvs: 5, vol: 78 },
     ];
     bank.extend(SPECS.iter().map(build_ep));
     bank
@@ -657,38 +682,38 @@ fn organ_bank() -> Vec<Patch> {
     bank.push(PRESETS[5].clone()); // LIVE FOREVER ORGAN (legacy)
     const SPECS: [OrganSpec; 25] = [
         // Pipe speech family (UI 24)
-        OrganSpec { name: "CHURCH_ORGAN", fam: OrganFam::Pipe24, l16: 71, l8: 77, l4: 63, l267: 53, l2: 43, det: 1, kvs: 3, amd: 0, pmd: 0, speed: 22, att: 82, rel: 58, vol: 74, hot: 60 },
-        OrganSpec { name: "CATHEDRAL_ORGAN", fam: OrganFam::Pipe24, l16: 77, l8: 80, l4: 66, l267: 56, l2: 46, det: 1, kvs: 3, amd: 0, pmd: 0, speed: 22, att: 80, rel: 62, vol: 78, hot: 64 },
-        OrganSpec { name: "PIPED_ORGAN", fam: OrganFam::Pipe24, l16: 68, l8: 74, l4: 60, l267: 50, l2: 40, det: 0, kvs: 3, amd: 0, pmd: 0, speed: 22, att: 78, rel: 60, vol: 72, hot: 58 },
-        OrganSpec { name: "GREAT_ORGAN", fam: OrganFam::Pipe24, l16: 60, l8: 72, l4: 58, l267: 48, l2: 38, det: 0, kvs: 3, amd: 0, pmd: 0, speed: 22, att: 80, rel: 56, vol: 70, hot: 56 },
-        OrganSpec { name: "CHOIR_ORGAN", fam: OrganFam::Pipe24, l16: 40, l8: 68, l4: 62, l267: 52, l2: 42, det: 0, kvs: 3, amd: 0, pmd: 0, speed: 22, att: 76, rel: 54, vol: 68, hot: 54 },
-        OrganSpec { name: "PEDAL_ORGAN", fam: OrganFam::Pipe24, l16: 77, l8: 60, l4: 40, l267: 20, l2: 10, det: 0, kvs: 2, amd: 0, pmd: 0, speed: 22, att: 84, rel: 60, vol: 72, hot: 44 },
-        OrganSpec { name: "SWELL_ORGAN", fam: OrganFam::Pipe24, l16: 55, l8: 70, l4: 64, l267: 54, l2: 44, det: 0, kvs: 3, amd: 0, pmd: 0, speed: 22, att: 72, rel: 52, vol: 68, hot: 52 },
+        OrganSpec { name: "CHURCH ORGAN", fam: OrganFam::Pipe24, l16: 71, l8: 77, l4: 63, l267: 53, l2: 43, det: 1, kvs: 3, amd: 0, pmd: 0, speed: 22, att: 82, rel: 58, vol: 74, hot: 60 },
+        OrganSpec { name: "CATHEDRAL ORGAN", fam: OrganFam::Pipe24, l16: 77, l8: 80, l4: 66, l267: 56, l2: 46, det: 1, kvs: 3, amd: 0, pmd: 0, speed: 22, att: 80, rel: 62, vol: 78, hot: 64 },
+        OrganSpec { name: "PIPED ORGAN", fam: OrganFam::Pipe24, l16: 68, l8: 74, l4: 60, l267: 50, l2: 40, det: 0, kvs: 3, amd: 0, pmd: 0, speed: 22, att: 78, rel: 60, vol: 72, hot: 58 },
+        OrganSpec { name: "GREAT ORGAN", fam: OrganFam::Pipe24, l16: 60, l8: 72, l4: 58, l267: 48, l2: 38, det: 0, kvs: 3, amd: 0, pmd: 0, speed: 22, att: 80, rel: 56, vol: 70, hot: 56 },
+        OrganSpec { name: "CHOIR ORGAN", fam: OrganFam::Pipe24, l16: 40, l8: 68, l4: 62, l267: 52, l2: 42, det: 0, kvs: 3, amd: 0, pmd: 0, speed: 22, att: 76, rel: 54, vol: 68, hot: 54 },
+        OrganSpec { name: "PEDAL ORGAN", fam: OrganFam::Pipe24, l16: 77, l8: 60, l4: 40, l267: 20, l2: 10, det: 0, kvs: 2, amd: 0, pmd: 0, speed: 22, att: 84, rel: 60, vol: 72, hot: 44 },
+        OrganSpec { name: "SWELL ORGAN", fam: OrganFam::Pipe24, l16: 55, l8: 70, l4: 64, l267: 54, l2: 44, det: 0, kvs: 3, amd: 0, pmd: 0, speed: 22, att: 72, rel: 52, vol: 68, hot: 52 },
         // Tonewheel Leslie family (UI 31)
-        OrganSpec { name: "ROTO_ORGAN", fam: OrganFam::Tone31, l16: 50, l8: 66, l4: 58, l267: 48, l2: 38, det: 1, kvs: 3, amd: 0, pmd: 8, speed: 30, att: 78, rel: 54, vol: 70, hot: 56 },
-        OrganSpec { name: "ROTO_FAST", fam: OrganFam::Tone31, l16: 50, l8: 66, l4: 58, l267: 48, l2: 38, det: 1, kvs: 3, amd: 0, pmd: 10, speed: 55, att: 78, rel: 50, vol: 70, hot: 58 },
-        OrganSpec { name: "ROTO_SLOW", fam: OrganFam::Tone31, l16: 50, l8: 66, l4: 58, l267: 48, l2: 38, det: 1, kvs: 3, amd: 0, pmd: 6, speed: 18, att: 78, rel: 56, vol: 70, hot: 54 },
-        OrganSpec { name: "JAZZ_ORGAN", fam: OrganFam::Tone31, l16: 40, l8: 70, l4: 55, l267: 45, l2: 35, det: 1, kvs: 4, amd: 0, pmd: 6, speed: 32, att: 82, rel: 50, vol: 68, hot: 60 },
-        OrganSpec { name: "GOSPEL_ORGAN", fam: OrganFam::Tone31, l16: 65, l8: 78, l4: 66, l267: 56, l2: 46, det: 1, kvs: 5, amd: 0, pmd: 4, speed: 28, att: 84, rel: 54, vol: 74, hot: 62 },
+        OrganSpec { name: "ROTO ORGAN", fam: OrganFam::Tone31, l16: 50, l8: 66, l4: 58, l267: 48, l2: 38, det: 1, kvs: 3, amd: 0, pmd: 8, speed: 30, att: 78, rel: 54, vol: 70, hot: 56 },
+        OrganSpec { name: "ROTO FAST", fam: OrganFam::Tone31, l16: 50, l8: 66, l4: 58, l267: 48, l2: 38, det: 1, kvs: 3, amd: 0, pmd: 10, speed: 55, att: 78, rel: 50, vol: 70, hot: 58 },
+        OrganSpec { name: "ROTO SLOW", fam: OrganFam::Tone31, l16: 50, l8: 66, l4: 58, l267: 48, l2: 38, det: 1, kvs: 3, amd: 0, pmd: 6, speed: 18, att: 78, rel: 56, vol: 70, hot: 54 },
+        OrganSpec { name: "JAZZ ORGAN", fam: OrganFam::Tone31, l16: 40, l8: 70, l4: 55, l267: 45, l2: 35, det: 1, kvs: 4, amd: 0, pmd: 6, speed: 32, att: 82, rel: 50, vol: 68, hot: 60 },
+        OrganSpec { name: "GOSPEL ORGAN", fam: OrganFam::Tone31, l16: 65, l8: 78, l4: 66, l267: 56, l2: 46, det: 1, kvs: 5, amd: 0, pmd: 4, speed: 28, att: 84, rel: 54, vol: 74, hot: 62 },
         // Overdrive family (UI 18)
-        OrganSpec { name: "BLUES_ORGAN", fam: OrganFam::Drive18, l16: 45, l8: 68, l4: 52, l267: 42, l2: 32, det: 1, kvs: 4, amd: 0, pmd: 0, speed: 36, att: 82, rel: 48, vol: 66, hot: 82 },
-        OrganSpec { name: "SOUL_ORGAN", fam: OrganFam::Drive18, l16: 50, l8: 72, l4: 58, l267: 48, l2: 38, det: 0, kvs: 4, amd: 14, pmd: 0, speed: 40, att: 80, rel: 48, vol: 70, hot: 84 },
+        OrganSpec { name: "BLUES ORGAN", fam: OrganFam::Drive18, l16: 45, l8: 68, l4: 52, l267: 42, l2: 32, det: 1, kvs: 4, amd: 0, pmd: 0, speed: 36, att: 82, rel: 48, vol: 66, hot: 82 },
+        OrganSpec { name: "SOUL ORGAN", fam: OrganFam::Drive18, l16: 50, l8: 72, l4: 58, l267: 48, l2: 38, det: 0, kvs: 4, amd: 14, pmd: 0, speed: 40, att: 80, rel: 48, vol: 70, hot: 84 },
         // Tonewheel again
-        OrganSpec { name: "COMBO_ORGAN", fam: OrganFam::Tone31, l16: 42, l8: 66, l4: 54, l267: 44, l2: 34, det: 1, kvs: 3, amd: 0, pmd: 5, speed: 30, att: 80, rel: 50, vol: 66, hot: 56 },
-        OrganSpec { name: "DRAWBAR_880", fam: OrganFam::Tone31, l16: 70, l8: 70, l4: 60, l267: 50, l2: 40, det: 0, kvs: 3, amd: 0, pmd: 0, speed: 22, att: 80, rel: 56, vol: 72, hot: 58 },
+        OrganSpec { name: "COMBO ORGAN", fam: OrganFam::Tone31, l16: 42, l8: 66, l4: 54, l267: 44, l2: 34, det: 1, kvs: 3, amd: 0, pmd: 5, speed: 30, att: 80, rel: 50, vol: 66, hot: 56 },
+        OrganSpec { name: "DRAWBAR 880", fam: OrganFam::Tone31, l16: 70, l8: 70, l4: 60, l267: 50, l2: 40, det: 0, kvs: 3, amd: 0, pmd: 0, speed: 22, att: 80, rel: 56, vol: 72, hot: 58 },
         // Overdrive
-        OrganSpec { name: "FAT_ORGAN", fam: OrganFam::Drive18, l16: 77, l8: 77, l4: 66, l267: 56, l2: 46, det: 2, kvs: 3, amd: 0, pmd: 0, speed: 22, att: 78, rel: 58, vol: 76, hot: 86 },
+        OrganSpec { name: "FAT ORGAN", fam: OrganFam::Drive18, l16: 77, l8: 77, l4: 66, l267: 56, l2: 46, det: 2, kvs: 3, amd: 0, pmd: 0, speed: 22, att: 78, rel: 58, vol: 76, hot: 86 },
         // Transistor additive (UI 32)
-        OrganSpec { name: "SMALL_ORGAN", fam: OrganFam::Trans32, l16: 20, l8: 58, l4: 50, l267: 40, l2: 30, det: 0, kvs: 3, amd: 0, pmd: 0, speed: 26, att: 80, rel: 48, vol: 62, hot: 0 },
-        OrganSpec { name: "PRACTICE_ORGAN", fam: OrganFam::Trans32, l16: 30, l8: 62, l4: 52, l267: 42, l2: 32, det: 0, kvs: 2, amd: 0, pmd: 0, speed: 26, att: 80, rel: 48, vol: 64, hot: 0 },
+        OrganSpec { name: "SMALL ORGAN", fam: OrganFam::Trans32, l16: 20, l8: 58, l4: 50, l267: 40, l2: 30, det: 0, kvs: 3, amd: 0, pmd: 0, speed: 26, att: 80, rel: 48, vol: 62, hot: 0 },
+        OrganSpec { name: "PRACTICE ORGAN", fam: OrganFam::Trans32, l16: 30, l8: 62, l4: 52, l267: 42, l2: 32, det: 0, kvs: 2, amd: 0, pmd: 0, speed: 26, att: 80, rel: 48, vol: 64, hot: 0 },
         // Tonewheel effects
-        OrganSpec { name: "CHORUS_ORGAN", fam: OrganFam::Tone31, l16: 45, l8: 68, l4: 60, l267: 50, l2: 40, det: 2, kvs: 3, amd: 4, pmd: 4, speed: 26, att: 76, rel: 52, vol: 68, hot: 56 },
-        OrganSpec { name: "TREMOLO_ORGAN", fam: OrganFam::Tone31, l16: 50, l8: 66, l4: 56, l267: 46, l2: 36, det: 0, kvs: 3, amd: 20, pmd: 0, speed: 45, att: 78, rel: 48, vol: 68, hot: 58 },
-        OrganSpec { name: "SPIN_ORGAN", fam: OrganFam::Tone31, l16: 48, l8: 64, l4: 56, l267: 46, l2: 36, det: 1, kvs: 3, amd: 10, pmd: 12, speed: 42, att: 78, rel: 50, vol: 68, hot: 60 },
+        OrganSpec { name: "CHORUS ORGAN", fam: OrganFam::Tone31, l16: 45, l8: 68, l4: 60, l267: 50, l2: 40, det: 2, kvs: 3, amd: 4, pmd: 4, speed: 26, att: 76, rel: 52, vol: 68, hot: 56 },
+        OrganSpec { name: "TREMOLO ORGAN", fam: OrganFam::Tone31, l16: 50, l8: 66, l4: 56, l267: 46, l2: 36, det: 0, kvs: 3, amd: 20, pmd: 0, speed: 45, att: 78, rel: 48, vol: 68, hot: 58 },
+        OrganSpec { name: "SPIN ORGAN", fam: OrganFam::Tone31, l16: 48, l8: 64, l4: 56, l267: 46, l2: 36, det: 1, kvs: 3, amd: 10, pmd: 12, speed: 42, att: 78, rel: 50, vol: 68, hot: 60 },
         // Pipe tail
-        OrganSpec { name: "BAROQUE_ORGAN", fam: OrganFam::Pipe24, l16: 62, l8: 70, l4: 58, l267: 48, l2: 38, det: 0, kvs: 3, amd: 0, pmd: 0, speed: 22, att: 76, rel: 58, vol: 70, hot: 56 },
-        OrganSpec { name: "SYMPHONIC_ORGAN", fam: OrganFam::Pipe24, l16: 72, l8: 76, l4: 64, l267: 54, l2: 44, det: 1, kvs: 3, amd: 0, pmd: 0, speed: 22, att: 76, rel: 60, vol: 74, hot: 62 },
-        OrganSpec { name: "FLUTE_ORGAN", fam: OrganFam::Pipe24, l16: 25, l8: 55, l4: 62, l267: 52, l2: 42, det: 0, kvs: 3, amd: 0, pmd: 0, speed: 22, att: 76, rel: 52, vol: 66, hot: 50 },
+        OrganSpec { name: "BAROQUE ORGAN", fam: OrganFam::Pipe24, l16: 62, l8: 70, l4: 58, l267: 48, l2: 38, det: 0, kvs: 3, amd: 0, pmd: 0, speed: 22, att: 76, rel: 58, vol: 70, hot: 56 },
+        OrganSpec { name: "SYMPHONIC ORGAN", fam: OrganFam::Pipe24, l16: 72, l8: 76, l4: 64, l267: 54, l2: 44, det: 1, kvs: 3, amd: 0, pmd: 0, speed: 22, att: 76, rel: 60, vol: 74, hot: 62 },
+        OrganSpec { name: "FLUTE ORGAN", fam: OrganFam::Pipe24, l16: 25, l8: 55, l4: 62, l267: 52, l2: 42, det: 0, kvs: 3, amd: 0, pmd: 0, speed: 22, att: 76, rel: 52, vol: 66, hot: 50 },
     ];
     bank.extend(SPECS.iter().map(build_organ));
     bank
@@ -848,7 +873,9 @@ fn build_string(s: &StringSpec) -> Patch {
                 lfo_wave: 4,
                 volume: s.vol,
                 operators: [
-                    OperatorPatch { rate_scaling: 3, ..op(1, 0, W_SINE, [s.att, s.dec, d2, 26], [78, 4, 0, 0], 3) },
+                    // Hot carrier: the pluck must stay audible through the
+                    // whole early window even with the very fast rate2.
+                    OperatorPatch { rate_scaling: 3, ..op(1, 0, W_SINE, [s.att, s.dec, d2, 26], [86, 4, 0, 0], 3) },
                     op(2, 0, W_SINE, [s.att.saturating_add(3).min(99), s.dec.saturating_add(6).min(99), d2, 28], [s.bright, 5, 0, 0], 4),
                     op(4, 0, W_SINE, [s.att.saturating_add(6).min(99), s.dec.saturating_sub(4).max(12), d2.saturating_sub(4).max(8), 26], [52, 3, 0, 0], 0),
                     op(6, 0, W_SINE, [s.att.saturating_add(8).min(99), s.dec.saturating_sub(2).max(12), d2.saturating_sub(2).max(8), 28], [s.bright.saturating_sub(8).max(44), 4, 0, 0], 0),
@@ -886,30 +913,30 @@ fn build_string(s: &StringSpec) -> Patch {
 
 fn strings_bank() -> Vec<Patch> {
     const SPECS: [StringSpec; 24] = [
-        StringSpec { name: "WARM_STRINGS", fam: StrFam::Sect19, att: 35, dec: 30, bright: 62, sus: 59, pmd: 6, amd: 0, speed: 28, delay: 15, det: 3, vol: 72 },
-        StringSpec { name: "SYNTH_STRINGS", fam: StrFam::Saw24, att: 30, dec: 28, bright: 76, sus: 61, pmd: 8, amd: 0, speed: 30, delay: 12, det: 4, vol: 74 },
-        StringSpec { name: "FULL_STRINGS", fam: StrFam::Sect19, att: 32, dec: 29, bright: 66, sus: 60, pmd: 5, amd: 0, speed: 26, delay: 18, det: 3, vol: 74 },
-        StringSpec { name: "CHAMBER_STRINGS", fam: StrFam::Sect19, att: 38, dec: 31, bright: 58, sus: 57, pmd: 4, amd: 0, speed: 24, delay: 20, det: 2, vol: 70 },
-        StringSpec { name: "SOLO_VIOLIN", fam: StrFam::Solo1, att: 40, dec: 30, bright: 80, sus: 58, pmd: 9, amd: 0, speed: 32, delay: 10, det: 2, vol: 72 },
-        StringSpec { name: "SOLO_CELLO", fam: StrFam::Solo1, att: 42, dec: 32, bright: 74, sus: 56, pmd: 8, amd: 0, speed: 30, delay: 12, det: 2, vol: 70 },
-        StringSpec { name: "VIOLIN_SECTION", fam: StrFam::Sect19, att: 34, dec: 29, bright: 70, sus: 59, pmd: 6, amd: 0, speed: 28, delay: 15, det: 3, vol: 72 },
-        StringSpec { name: "CELLO_CHOIR", fam: StrFam::Sect19, att: 36, dec: 31, bright: 56, sus: 55, pmd: 6, amd: 0, speed: 26, delay: 18, det: 2, vol: 70 },
-        StringSpec { name: "DOUBLE_BASS", fam: StrFam::Tower16, att: 40, dec: 33, bright: 74, sus: 52, pmd: 4, amd: 0, speed: 22, delay: 22, det: 1, vol: 68 },
+        StringSpec { name: "WARM STRINGS", fam: StrFam::Sect19, att: 35, dec: 30, bright: 62, sus: 59, pmd: 6, amd: 0, speed: 28, delay: 15, det: 3, vol: 72 },
+        StringSpec { name: "SYNTH STRINGS", fam: StrFam::Saw24, att: 30, dec: 28, bright: 76, sus: 61, pmd: 8, amd: 0, speed: 30, delay: 12, det: 4, vol: 74 },
+        StringSpec { name: "FULL STRINGS", fam: StrFam::Sect19, att: 32, dec: 29, bright: 66, sus: 60, pmd: 5, amd: 0, speed: 26, delay: 18, det: 3, vol: 74 },
+        StringSpec { name: "CHAMBER STRINGS", fam: StrFam::Sect19, att: 38, dec: 31, bright: 58, sus: 57, pmd: 4, amd: 0, speed: 24, delay: 20, det: 2, vol: 70 },
+        StringSpec { name: "SOLO VIOLIN", fam: StrFam::Solo1, att: 40, dec: 30, bright: 80, sus: 58, pmd: 9, amd: 0, speed: 32, delay: 10, det: 2, vol: 72 },
+        StringSpec { name: "SOLO CELLO", fam: StrFam::Solo1, att: 42, dec: 32, bright: 74, sus: 56, pmd: 8, amd: 0, speed: 30, delay: 12, det: 2, vol: 70 },
+        StringSpec { name: "VIOLIN SECTION", fam: StrFam::Sect19, att: 34, dec: 29, bright: 70, sus: 59, pmd: 6, amd: 0, speed: 28, delay: 15, det: 3, vol: 72 },
+        StringSpec { name: "CELLO CHOIR", fam: StrFam::Sect19, att: 36, dec: 31, bright: 56, sus: 55, pmd: 6, amd: 0, speed: 26, delay: 18, det: 2, vol: 70 },
+        StringSpec { name: "DOUBLE BASS", fam: StrFam::Tower16, att: 40, dec: 33, bright: 74, sus: 52, pmd: 4, amd: 0, speed: 22, delay: 22, det: 1, vol: 68 },
         StringSpec { name: "VIOLA", fam: StrFam::Tower16, att: 36, dec: 30, bright: 78, sus: 56, pmd: 5, amd: 0, speed: 26, delay: 18, det: 2, vol: 70 },
-        StringSpec { name: "ENSEMBLE_STRINGS", fam: StrFam::Sect19, att: 33, dec: 29, bright: 64, sus: 59, pmd: 6, amd: 0, speed: 27, delay: 16, det: 4, vol: 72 },
-        StringSpec { name: "TREMOLO_STRINGS", fam: StrFam::Trem7, att: 30, dec: 28, bright: 76, sus: 58, pmd: 0, amd: 18, speed: 50, delay: 0, det: 3, vol: 70 },
-        StringSpec { name: "SUSTAINED_VIOLINS", fam: StrFam::Sect19, att: 30, dec: 26, bright: 62, sus: 62, pmd: 5, amd: 0, speed: 25, delay: 20, det: 3, vol: 72 },
-        StringSpec { name: "PIZZICATO", fam: StrFam::Pizz2, att: 70, dec: 22, bright: 86, sus: 8, pmd: 0, amd: 0, speed: 30, delay: 0, det: 2, vol: 72 },
-        StringSpec { name: "CRYSTAL_STRINGS", fam: StrFam::Saw24, att: 34, dec: 28, bright: 80, sus: 57, pmd: 10, amd: 0, speed: 30, delay: 14, det: 3, vol: 72 },
-        StringSpec { name: "DARK_STRINGS", fam: StrFam::Tower16, att: 36, dec: 30, bright: 66, sus: 54, pmd: 4, amd: 0, speed: 24, delay: 20, det: 2, vol: 68 },
-        StringSpec { name: "BRIGHT_STRINGS", fam: StrFam::Trem7, att: 32, dec: 28, bright: 82, sus: 60, pmd: 7, amd: 0, speed: 29, delay: 12, det: 3, vol: 74 },
-        StringSpec { name: "WIDE_STRINGS", fam: StrFam::Sect19, att: 33, dec: 29, bright: 62, sus: 58, pmd: 5, amd: 0, speed: 26, delay: 18, det: 5, vol: 72 },
-        StringSpec { name: "FAT_STRINGS", fam: StrFam::Sect19, att: 34, dec: 30, bright: 70, sus: 60, pmd: 6, amd: 0, speed: 27, delay: 15, det: 4, vol: 74 },
-        StringSpec { name: "CINEMA_STRINGS", fam: StrFam::Sect19, att: 31, dec: 28, bright: 68, sus: 60, pmd: 7, amd: 0, speed: 28, delay: 14, det: 3, vol: 74 },
-        StringSpec { name: "EPIC_STRINGS", fam: StrFam::Sect19, att: 28, dec: 27, bright: 74, sus: 62, pmd: 9, amd: 0, speed: 30, delay: 12, det: 4, vol: 76 },
-        StringSpec { name: "STACCATO_STRINGS", fam: StrFam::Pizz2, att: 62, dec: 18, bright: 84, sus: 6, pmd: 0, amd: 0, speed: 30, delay: 0, det: 2, vol: 72 },
-        StringSpec { name: "SHIMMER_STRINGS", fam: StrFam::Saw24, att: 32, dec: 28, bright: 84, sus: 58, pmd: 12, amd: 0, speed: 32, delay: 20, det: 4, vol: 72 },
-        StringSpec { name: "ANGEL_STRINGS", fam: StrFam::Saw24, att: 38, dec: 29, bright: 78, sus: 57, pmd: 12, amd: 0, speed: 26, delay: 24, det: 6, vol: 70 },
+        StringSpec { name: "ENSEMBLE STRINGS", fam: StrFam::Sect19, att: 33, dec: 29, bright: 64, sus: 59, pmd: 6, amd: 0, speed: 27, delay: 16, det: 4, vol: 72 },
+        StringSpec { name: "TREMOLO STRINGS", fam: StrFam::Trem7, att: 30, dec: 28, bright: 76, sus: 58, pmd: 0, amd: 18, speed: 50, delay: 0, det: 3, vol: 70 },
+        StringSpec { name: "SUSTAINED VIOLINS", fam: StrFam::Sect19, att: 30, dec: 26, bright: 62, sus: 62, pmd: 5, amd: 0, speed: 25, delay: 20, det: 3, vol: 72 },
+        StringSpec { name: "PIZZICATO", fam: StrFam::Pizz2, att: 70, dec: 78, bright: 86, sus: 8, pmd: 0, amd: 0, speed: 30, delay: 0, det: 2, vol: 84 },
+        StringSpec { name: "CRYSTAL STRINGS", fam: StrFam::Saw24, att: 34, dec: 28, bright: 80, sus: 57, pmd: 10, amd: 0, speed: 30, delay: 14, det: 3, vol: 72 },
+        StringSpec { name: "DARK STRINGS", fam: StrFam::Tower16, att: 36, dec: 30, bright: 66, sus: 54, pmd: 4, amd: 0, speed: 24, delay: 20, det: 2, vol: 68 },
+        StringSpec { name: "BRIGHT STRINGS", fam: StrFam::Trem7, att: 32, dec: 28, bright: 82, sus: 60, pmd: 7, amd: 0, speed: 29, delay: 12, det: 3, vol: 74 },
+        StringSpec { name: "WIDE STRINGS", fam: StrFam::Sect19, att: 33, dec: 29, bright: 62, sus: 58, pmd: 5, amd: 0, speed: 26, delay: 18, det: 5, vol: 72 },
+        StringSpec { name: "FAT STRINGS", fam: StrFam::Sect19, att: 34, dec: 30, bright: 70, sus: 60, pmd: 6, amd: 0, speed: 27, delay: 15, det: 4, vol: 74 },
+        StringSpec { name: "CINEMA STRINGS", fam: StrFam::Sect19, att: 31, dec: 28, bright: 68, sus: 60, pmd: 7, amd: 0, speed: 28, delay: 14, det: 3, vol: 74 },
+        StringSpec { name: "EPIC STRINGS", fam: StrFam::Sect19, att: 28, dec: 27, bright: 74, sus: 62, pmd: 9, amd: 0, speed: 30, delay: 12, det: 4, vol: 76 },
+        StringSpec { name: "STACCATO STRINGS", fam: StrFam::Pizz2, att: 62, dec: 76, bright: 84, sus: 6, pmd: 0, amd: 0, speed: 30, delay: 0, det: 2, vol: 84 },
+        StringSpec { name: "SHIMMER STRINGS", fam: StrFam::Saw24, att: 32, dec: 28, bright: 84, sus: 58, pmd: 12, amd: 0, speed: 32, delay: 20, det: 4, vol: 72 },
+        StringSpec { name: "ANGEL STRINGS", fam: StrFam::Saw24, att: 38, dec: 29, bright: 78, sus: 57, pmd: 12, amd: 0, speed: 26, delay: 24, det: 6, vol: 70 },
     ];
     SPECS.iter().map(build_string).collect()
 }// ─────────────────────────────────────────────────────────────── synth ───
@@ -1045,7 +1072,10 @@ fn build_synth(s: &SynthSpec) -> Patch {
         }
         SynthFam::Bell22 => {
             // UI 22 bell/percussion: hot inharmonic strike modulator, fast
-            // two-stage decay to silence, KRS snap and KLS top roll-off.
+            // two-stage decay (stage 1 drops ~14 dB into the level2 knee,
+            // stage 2 sings it down to silence), KRS snap and KLS top
+            // roll-off on the MODULATORS only — the carriers keep full
+            // volume so the top register stays audible.
             let roll = |o: OperatorPatch| roll_or(o, s.kls_rd, s.kls_rc);
             Patch {
                 name: s.name.into(),
@@ -1059,16 +1089,16 @@ fn build_synth(s: &SynthSpec) -> Patch {
                 lfo_wave: 4,
                 volume: s.vol,
                 operators: [
-                    // OP1 carrier: strike tone
-                    roll(OperatorPatch { rate_scaling: 5, ams: if s.amd > 0 { 1 } else { 0 }, ..op(1, 0, W_SINE, [s.att, s.dec, d2.saturating_sub(10).max(16), s.rel], [76, 6, 0, 0], s.kvs) }),
-                    // OP2 strike modulator: hot inharmonic partial
+                    // OP1 carrier: strike tone, two-stage knee at level2
+                    OperatorPatch { rate_scaling: 5, ams: if s.amd > 0 { 1 } else { 0 }, ..op(1, 0, W_SINE, [s.att, s.dec, d2.saturating_sub(10).max(16), s.rel], [76, 62, 0, 0], s.kvs) },
+                    // OP2 strike modulator: hot inharmonic partial, transient
                     roll(OperatorPatch { rate_scaling: 5, ..op(s.mc, s.mf, W_SINE, [s.att.saturating_add(2).min(99), s.dec.saturating_add(8).min(99), d2.saturating_sub(4).max(12), s.rel], [s.ml, 8, 0, 0], s.kvs.saturating_add(1).min(7)) }),
-                    // OP3 carrier 2.4x partial
-                    roll(op(2, 37, W_SINE, [s.att.saturating_add(4).min(99), s.dec.saturating_sub(6).max(14), d2.saturating_sub(12).max(10), s.rel], [48, 5, 0, 0], 0)),
-                    // OP4 carrier 3.9x partial
-                    roll(op(3, 90, W_SINE, [s.att.saturating_add(6).min(99), s.dec.saturating_sub(10).max(12), d2.saturating_sub(16).max(8), s.rel], [40, 4, 0, 0], 0)),
-                    // OP5 carrier 1.41x: beating shimmer partial
-                    roll(op(1, 41, W_SINE, [s.att.saturating_add(8).min(99), s.dec.saturating_sub(8).max(12), d2.saturating_sub(14).max(8), s.rel], [36, 4, 0, 0], 0)),
+                    // OP3 carrier 2.4x partial, proportional knee
+                    op(2, 37, W_SINE, [s.att.saturating_add(4).min(99), s.dec.saturating_sub(6).max(14), d2.saturating_sub(12).max(10), s.rel], [48, 41, 0, 0], 0),
+                    // OP4 carrier 3.9x partial, proportional knee
+                    op(3, 90, W_SINE, [s.att.saturating_add(6).min(99), s.dec.saturating_sub(10).max(12), d2.saturating_sub(16).max(8), s.rel], [40, 33, 0, 0], 0),
+                    // OP5 carrier 1.41x: beating shimmer partial, knee
+                    op(1, 41, W_SINE, [s.att.saturating_add(8).min(99), s.dec.saturating_sub(8).max(12), d2.saturating_sub(14).max(8), s.rel], [36, 29, 0, 0], 0),
                     // OP6 shimmer modulator 7.3x -> upper carriers, feedback
                     roll(op(7, 30, W_SINE, [s.att.saturating_add(10).min(99), s.dec.saturating_sub(4).max(14), d2.saturating_sub(10).max(8), s.rel], [62, 6, 0, 0], 0)),
                 ],
@@ -1135,32 +1165,32 @@ fn synth_bank() -> Vec<Patch> {
     bank.push(PRESETS[6].clone()); // BREAK FREE BRASS (legacy)
     const SPECS: [SynthSpec; 21] = [
         // Sharp FM leads/basses (UI 2, full cascade)
-        SynthSpec { name: "SAW_LEAD", fam: SynthFam::Fm2, w: W_SAW, mc: 1, mf: 0, ml: 84, fb: 7, ratios: [0; 5], spread: 0, att: 72, dec: 50, sus: 56, rel: 46, mat: 0, kvs: 6, pmd: 4, speed: 28, delay: 6, vol: 80, amd: 0, kls_rd: 0, kls_rc: 0 },
-        SynthSpec { name: "ACID_SAW", fam: SynthFam::Fm2, w: W_SAW, mc: 2, mf: 0, ml: 88, fb: 7, ratios: [0; 5], spread: 0, att: 80, dec: 55, sus: 50, rel: 50, mat: 0, kvs: 7, pmd: 0, speed: 24, delay: 0, vol: 80, amd: 0, kls_rd: 0, kls_rc: 0 },
-        SynthSpec { name: "SQUARE_LEAD", fam: SynthFam::Fm2, w: W_SQUARE, mc: 1, mf: 0, ml: 80, fb: 6, ratios: [0; 5], spread: 0, att: 70, dec: 48, sus: 55, rel: 44, mat: 0, kvs: 6, pmd: 5, speed: 30, delay: 8, vol: 78, amd: 0, kls_rd: 0, kls_rc: 0 },
-        SynthSpec { name: "PULSE_LEAD", fam: SynthFam::Fm2, w: W_PULSE, mc: 1, mf: 0, ml: 82, fb: 7, ratios: [0; 5], spread: 0, att: 72, dec: 50, sus: 54, rel: 46, mat: 0, kvs: 6, pmd: 6, speed: 26, delay: 10, vol: 78, amd: 0, kls_rd: 0, kls_rc: 0 },
-        SynthSpec { name: "SAW_BASS", fam: SynthFam::Fm2, w: W_SAW, mc: 1, mf: 0, ml: 78, fb: 6, ratios: [0; 5], spread: 0, att: 82, dec: 55, sus: 52, rel: 52, mat: 0, kvs: 7, pmd: 0, speed: 20, delay: 0, vol: 84, amd: 0, kls_rd: 0, kls_rc: 0 },
-        SynthSpec { name: "PULSE_BASS", fam: SynthFam::Fm2, w: W_PULSE, mc: 2, mf: 0, ml: 78, fb: 6, ratios: [0; 5], spread: 0, att: 84, dec: 52, sus: 50, rel: 50, mat: 0, kvs: 7, pmd: 0, speed: 20, delay: 0, vol: 82, amd: 0, kls_rd: 0, kls_rc: 0 },
+        SynthSpec { name: "SAW LEAD", fam: SynthFam::Fm2, w: W_SAW, mc: 1, mf: 0, ml: 84, fb: 7, ratios: [0; 5], spread: 0, att: 72, dec: 50, sus: 56, rel: 46, mat: 0, kvs: 6, pmd: 4, speed: 28, delay: 6, vol: 80, amd: 0, kls_rd: 0, kls_rc: 0 },
+        SynthSpec { name: "ACID SAW", fam: SynthFam::Fm2, w: W_SAW, mc: 2, mf: 0, ml: 88, fb: 7, ratios: [0; 5], spread: 0, att: 80, dec: 55, sus: 50, rel: 50, mat: 0, kvs: 7, pmd: 0, speed: 24, delay: 0, vol: 80, amd: 0, kls_rd: 0, kls_rc: 0 },
+        SynthSpec { name: "SQUARE LEAD", fam: SynthFam::Fm2, w: W_SQUARE, mc: 1, mf: 0, ml: 80, fb: 6, ratios: [0; 5], spread: 0, att: 70, dec: 48, sus: 55, rel: 44, mat: 0, kvs: 6, pmd: 5, speed: 30, delay: 8, vol: 78, amd: 0, kls_rd: 0, kls_rc: 0 },
+        SynthSpec { name: "PULSE LEAD", fam: SynthFam::Fm2, w: W_PULSE, mc: 1, mf: 0, ml: 82, fb: 7, ratios: [0; 5], spread: 0, att: 72, dec: 50, sus: 54, rel: 46, mat: 0, kvs: 6, pmd: 6, speed: 26, delay: 10, vol: 78, amd: 0, kls_rd: 0, kls_rc: 0 },
+        SynthSpec { name: "SAW BASS", fam: SynthFam::Fm2, w: W_SAW, mc: 1, mf: 0, ml: 78, fb: 6, ratios: [0; 5], spread: 0, att: 82, dec: 55, sus: 52, rel: 52, mat: 0, kvs: 7, pmd: 0, speed: 20, delay: 0, vol: 84, amd: 0, kls_rd: 0, kls_rc: 0 },
+        SynthSpec { name: "PULSE BASS", fam: SynthFam::Fm2, w: W_PULSE, mc: 2, mf: 0, ml: 78, fb: 6, ratios: [0; 5], spread: 0, att: 84, dec: 52, sus: 50, rel: 50, mat: 0, kvs: 7, pmd: 0, speed: 20, delay: 0, vol: 82, amd: 0, kls_rd: 0, kls_rc: 0 },
         // Supersaw walls (UI 24, hot carriers + saw sheen modulator)
-        SynthSpec { name: "SUPER_SAW", fam: SynthFam::Super24, w: 0, mc: 0, mf: 0, ml: 0, fb: 3, ratios: [1, 1, 1, 1, 1], spread: 4, att: 70, dec: 48, sus: 56, rel: 44, mat: 0, kvs: 0, pmd: 5, speed: 28, delay: 6, vol: 78, amd: 0, kls_rd: 0, kls_rc: 0 },
-        SynthSpec { name: "FAT_SAW", fam: SynthFam::Super24, w: 0, mc: 0, mf: 0, ml: 0, fb: 3, ratios: [1, 1, 1, 2, 2], spread: 6, att: 68, dec: 46, sus: 55, rel: 42, mat: 0, kvs: 0, pmd: 6, speed: 26, delay: 8, vol: 78, amd: 0, kls_rd: 0, kls_rc: 0 },
-        SynthSpec { name: "WIDE_SAW", fam: SynthFam::Super24, w: 0, mc: 0, mf: 0, ml: 0, fb: 3, ratios: [1, 1, 1, 1, 1], spread: 7, att: 34, dec: 30, sus: 58, rel: 34, mat: 0, kvs: 0, pmd: 8, speed: 26, delay: 16, vol: 74, amd: 0, kls_rd: 0, kls_rc: 0 },
-        SynthSpec { name: "SAW_STACK", fam: SynthFam::Super24, w: 0, mc: 0, mf: 0, ml: 0, fb: 3, ratios: [1, 1, 2, 2, 1], spread: 3, att: 66, dec: 44, sus: 54, rel: 40, mat: 0, kvs: 0, pmd: 4, speed: 30, delay: 4, vol: 78, amd: 0, kls_rd: 0, kls_rc: 0 },
-        SynthSpec { name: "SAW_STRINGS", fam: SynthFam::Super24, w: 0, mc: 0, mf: 0, ml: 0, fb: 3, ratios: [1, 1, 1, 1, 1], spread: 5, att: 32, dec: 28, sus: 60, rel: 32, mat: 0, kvs: 0, pmd: 7, speed: 28, delay: 14, vol: 74, amd: 0, kls_rd: 0, kls_rc: 0 },
-        SynthSpec { name: "SAW_WINDS", fam: SynthFam::Super24, w: 0, mc: 0, mf: 0, ml: 0, fb: 3, ratios: [1, 1, 1, 1, 2], spread: 6, att: 36, dec: 30, sus: 60, rel: 40, mat: 0, kvs: 0, pmd: 9, speed: 26, delay: 20, vol: 74, amd: 0, kls_rd: 0, kls_rc: 0 },
+        SynthSpec { name: "SUPER SAW", fam: SynthFam::Super24, w: 0, mc: 0, mf: 0, ml: 0, fb: 3, ratios: [1, 1, 1, 1, 1], spread: 4, att: 70, dec: 48, sus: 56, rel: 44, mat: 0, kvs: 0, pmd: 5, speed: 28, delay: 6, vol: 78, amd: 0, kls_rd: 0, kls_rc: 0 },
+        SynthSpec { name: "FAT SAW", fam: SynthFam::Super24, w: 0, mc: 0, mf: 0, ml: 0, fb: 3, ratios: [1, 1, 1, 2, 2], spread: 6, att: 68, dec: 46, sus: 55, rel: 42, mat: 0, kvs: 0, pmd: 6, speed: 26, delay: 8, vol: 78, amd: 0, kls_rd: 0, kls_rc: 0 },
+        SynthSpec { name: "WIDE SAW", fam: SynthFam::Super24, w: 0, mc: 0, mf: 0, ml: 0, fb: 3, ratios: [1, 1, 1, 1, 1], spread: 7, att: 34, dec: 30, sus: 58, rel: 34, mat: 0, kvs: 0, pmd: 8, speed: 26, delay: 16, vol: 74, amd: 0, kls_rd: 0, kls_rc: 0 },
+        SynthSpec { name: "SAW STACK", fam: SynthFam::Super24, w: 0, mc: 0, mf: 0, ml: 0, fb: 3, ratios: [1, 1, 2, 2, 1], spread: 3, att: 66, dec: 44, sus: 54, rel: 40, mat: 0, kvs: 0, pmd: 4, speed: 30, delay: 4, vol: 78, amd: 0, kls_rd: 0, kls_rc: 0 },
+        SynthSpec { name: "SAW STRINGS", fam: SynthFam::Super24, w: 0, mc: 0, mf: 0, ml: 0, fb: 3, ratios: [1, 1, 1, 1, 1], spread: 5, att: 32, dec: 28, sus: 60, rel: 32, mat: 0, kvs: 0, pmd: 7, speed: 28, delay: 14, vol: 74, amd: 0, kls_rd: 0, kls_rc: 0 },
+        SynthSpec { name: "SAW WINDS", fam: SynthFam::Super24, w: 0, mc: 0, mf: 0, ml: 0, fb: 3, ratios: [1, 1, 1, 1, 2], spread: 6, att: 36, dec: 30, sus: 60, rel: 40, mat: 0, kvs: 0, pmd: 9, speed: 26, delay: 20, vol: 74, amd: 0, kls_rd: 0, kls_rc: 0 },
         // Saw tower brass (UI 16)
-        SynthSpec { name: "SAW_BRASS", fam: SynthFam::Tower16, w: W_SAW, mc: 2, mf: 0, ml: 86, fb: 5, ratios: [0; 5], spread: 0, att: 66, dec: 48, sus: 0, rel: 44, mat: 0, kvs: 0, pmd: 5, speed: 26, delay: 8, vol: 80, amd: 0, kls_rd: 0, kls_rc: 0 },
+        SynthSpec { name: "SAW BRASS", fam: SynthFam::Tower16, w: W_SAW, mc: 2, mf: 0, ml: 86, fb: 5, ratios: [0; 5], spread: 0, att: 66, dec: 48, sus: 0, rel: 44, mat: 0, kvs: 0, pmd: 5, speed: 26, delay: 8, vol: 80, amd: 0, kls_rd: 0, kls_rc: 0 },
         // Inharmonic bells and mallets (UI 22)
-        SynthSpec { name: "CHIME_BELLS", fam: SynthFam::Bell22, w: 0, mc: 14, mf: 0, ml: 86, fb: 5, ratios: [0; 5], spread: 0, att: 82, dec: 60, sus: 0, rel: 55, mat: 0, kvs: 6, pmd: 0, speed: 30, delay: 0, vol: 76, amd: 0, kls_rd: 34, kls_rc: 0 },
+        SynthSpec { name: "CHIME BELLS", fam: SynthFam::Bell22, w: 0, mc: 14, mf: 0, ml: 86, fb: 5, ratios: [0; 5], spread: 0, att: 82, dec: 60, sus: 0, rel: 55, mat: 0, kvs: 6, pmd: 0, speed: 30, delay: 0, vol: 76, amd: 0, kls_rd: 34, kls_rc: 0 },
         SynthSpec { name: "TUBULAR", fam: SynthFam::Bell22, w: 0, mc: 7, mf: 0, ml: 84, fb: 5, ratios: [0; 5], spread: 0, att: 80, dec: 66, sus: 0, rel: 58, mat: 0, kvs: 6, pmd: 0, speed: 30, delay: 0, vol: 76, amd: 0, kls_rd: 30, kls_rc: 0 },
         SynthSpec { name: "GLOCKENSPIEL", fam: SynthFam::Bell22, w: 0, mc: 14, mf: 50, ml: 88, fb: 5, ratios: [0; 5], spread: 0, att: 88, dec: 52, sus: 0, rel: 50, mat: 0, kvs: 7, pmd: 0, speed: 30, delay: 0, vol: 74, amd: 0, kls_rd: 36, kls_rc: 0 },
         SynthSpec { name: "XYLOPHONE", fam: SynthFam::Bell22, w: 0, mc: 9, mf: 0, ml: 86, fb: 5, ratios: [0; 5], spread: 0, att: 90, dec: 44, sus: 0, rel: 46, mat: 0, kvs: 7, pmd: 0, speed: 30, delay: 0, vol: 74, amd: 0, kls_rd: 34, kls_rc: 0 },
         SynthSpec { name: "VIBRAPHONE", fam: SynthFam::Bell22, w: 0, mc: 5, mf: 0, ml: 82, fb: 5, ratios: [0; 5], spread: 0, att: 80, dec: 58, sus: 0, rel: 54, mat: 0, kvs: 6, pmd: 0, speed: 40, delay: 0, vol: 74, amd: 16, kls_rd: 30, kls_rc: 0 },
         // Sweep pads (UI 19, mod attack slower than carrier)
-        SynthSpec { name: "WARM_PAD", fam: SynthFam::Pad19, w: 0, mc: 0, mf: 0, ml: 76, fb: 2, ratios: [0; 5], spread: 0, att: 58, dec: 30, sus: 57, rel: 30, mat: 44, kvs: 0, pmd: 5, speed: 26, delay: 20, vol: 70, amd: 0, kls_rd: 0, kls_rc: 0 },
-        SynthSpec { name: "SPACE_PAD", fam: SynthFam::Pad19, w: 0, mc: 0, mf: 0, ml: 80, fb: 2, ratios: [0; 5], spread: 0, att: 54, dec: 30, sus: 58, rel: 30, mat: 40, kvs: 0, pmd: 14, speed: 26, delay: 30, vol: 70, amd: 0, kls_rd: 0, kls_rc: 0 },
+        SynthSpec { name: "WARM PAD", fam: SynthFam::Pad19, w: 0, mc: 0, mf: 0, ml: 76, fb: 2, ratios: [0; 5], spread: 0, att: 58, dec: 30, sus: 57, rel: 30, mat: 44, kvs: 0, pmd: 5, speed: 26, delay: 20, vol: 70, amd: 0, kls_rd: 0, kls_rc: 0 },
+        SynthSpec { name: "SPACE PAD", fam: SynthFam::Pad19, w: 0, mc: 0, mf: 0, ml: 80, fb: 2, ratios: [0; 5], spread: 0, att: 54, dec: 30, sus: 58, rel: 30, mat: 40, kvs: 0, pmd: 14, speed: 26, delay: 30, vol: 70, amd: 0, kls_rd: 0, kls_rc: 0 },
         // Brass stab (UI 22)
-        SynthSpec { name: "BRASS_STAB", fam: SynthFam::Stab22, w: 0, mc: 2, mf: 0, ml: 84, fb: 5, ratios: [0; 5], spread: 0, att: 82, dec: 50, sus: 60, rel: 46, mat: 0, kvs: 0, pmd: 4, speed: 24, delay: 20, vol: 76, amd: 0, kls_rd: 0, kls_rc: 0 },
+        SynthSpec { name: "BRASS STAB", fam: SynthFam::Stab22, w: 0, mc: 2, mf: 0, ml: 84, fb: 5, ratios: [0; 5], spread: 0, att: 82, dec: 50, sus: 60, rel: 46, mat: 0, kvs: 0, pmd: 4, speed: 24, delay: 20, vol: 76, amd: 0, kls_rd: 0, kls_rc: 0 },
     ];
     bank.extend(SPECS.iter().map(build_synth));
     bank
@@ -1364,11 +1394,10 @@ mod tests {
             let mut buf = vec![0.0f32; frames * 2];
             eng.render(&mut buf, rate);
             let peak = buf.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
-            let crossings = buf[..frames]
-                .windows(2)
-                .filter(|w| (w[0] < 0.0) != (w[1] < 0.0))
-                .count();
-            measured.push((p.name.clone(), p.group.clone(), crossings as f32 / frames as f32, peak));
+            // Brightness on the left channel only — the interleaved stereo
+            // buffer would count fake crossings at every channel swap.
+            let left: Vec<f32> = buf.chunks(2).map(|f| f[0]).collect();
+            measured.push((p.name.clone(), p.group.clone(), mono_zcr(&left), peak));
             eng.note_off(60);
         }
         // Brightness spread: the brightest voice must be at least 2x the
@@ -1405,6 +1434,178 @@ mod tests {
                 brightest >= median,
                 "group {g} is entirely darker than the bank median ({median:.4})"
             );
+        }
+    }
+
+    // ───────────────────────── sound-design QA suite ─────────────────────
+
+    /// Find a bank instrument by display name, ignoring underscores, spaces
+    /// and case (so "SUITCASE_EP" finds "SUITCASE EP").
+    fn find_patch(bank: &[Patch], name: &str) -> Patch {
+        let norm = |s: &str| -> String {
+            s.chars()
+                .filter(|c| *c != '_' && *c != ' ')
+                .collect::<String>()
+                .to_ascii_uppercase()
+        };
+        let want = norm(name);
+        bank.iter()
+            .find(|p| norm(&p.name) == want)
+            .cloned()
+            .unwrap_or_else(|| panic!("no bank instrument named {name:?}"))
+    }
+
+    /// Render one held note (velocity 100) for `dur_s` seconds and return
+    /// the left-channel mono signal.
+    fn render_mono_note(patch: &Patch, note: u8, dur_s: f32) -> Vec<f32> {
+        let rate = 44100.0f32;
+        let frames = (dur_s * rate) as usize;
+        let mut eng = Engine::new(patch.clone());
+        eng.note_on(note, 100);
+        let mut buf = vec![0.0f32; frames * 2];
+        eng.render(&mut buf, rate);
+        buf.chunks(2).map(|f| f[0]).collect()
+    }
+
+    /// RMS of the samples inside the [start_ms, end_ms] window.
+    fn window_rms(samples: &[f32], rate: f32, start_ms: f32, end_ms: f32) -> f32 {
+        let a = ((start_ms / 1000.0) * rate) as usize;
+        let b = (((end_ms / 1000.0) * rate) as usize).min(samples.len());
+        if b <= a {
+            return 0.0;
+        }
+        let sum: f32 = samples[a..b].iter().map(|&s| s * s).sum();
+        (sum / (b - a) as f32).sqrt()
+    }
+
+    /// Zero-crossing rate (crossings per sample) of a mono signal.
+    fn mono_zcr(samples: &[f32]) -> f32 {
+        if samples.len() < 2 {
+            return 0.0;
+        }
+        let crossings = samples
+            .windows(2)
+            .filter(|w| (w[0] < 0.0) != (w[1] < 0.0))
+            .count();
+        crossings as f32 / samples.len() as f32
+    }
+
+    /// Decay-polarity QA: rate2 means "higher = faster decay", so the fast
+    /// percussive members must be quiet by the late window, the two-stage
+    /// pianos/EP must still ring at their sustain knee, and the sustained
+    /// strings/organ must hold their level while the key is down.
+    #[test]
+    fn decay_polarity_and_two_stage_sustain_qa() {
+        let rate = 44100.0f32;
+        let bank = factory_bank();
+
+        // Plucks: audible attack, dead by 350..480 ms.
+        for name in ["PIZZICATO", "STACCATO STRINGS"] {
+            let p = find_patch(&bank, name);
+            let s = render_mono_note(&p, 60, 0.5);
+            let early = window_rms(&s, rate, 5.0, 60.0);
+            let late = window_rms(&s, rate, 350.0, 480.0);
+            assert!(
+                early > 0.01,
+                "{name}: pluck attack too quiet (early {early:.4})"
+            );
+            assert!(
+                late < 0.16 * early,
+                "{name}: pluck does not decay (late {late:.4} vs early {early:.4})"
+            );
+        }
+
+        // Two-stage decay: the level2 sustain knee is still ringing at
+        // 350..450 ms for the sustaining grands and EPs.
+        for name in ["GRAND 1", "CINEMATIC PIANO", "HALL PIANO", "SUITCASE EP"] {
+            let p = find_patch(&bank, name);
+            let s = render_mono_note(&p, 60, 0.5);
+            let early = window_rms(&s, rate, 5.0, 70.0);
+            let sustain = window_rms(&s, rate, 350.0, 450.0);
+            assert!(
+                early > 0.01,
+                "{name}: attack too quiet (early {early:.4})"
+            );
+            assert!(
+                sustain >= 0.10 * early,
+                "{name}: sustain knee collapsed (sustain {sustain:.4} vs early {early:.4})"
+            );
+        }
+
+        // Sustained voices: hold 0.6 s; the late window must stay audible
+        // and within half of the mid window.
+        for name in ["WARM STRINGS", "CHURCH ORGAN"] {
+            let p = find_patch(&bank, name);
+            let s = render_mono_note(&p, 60, 0.6);
+            let mid = window_rms(&s, rate, 150.0, 250.0);
+            let late = window_rms(&s, rate, 450.0, 580.0);
+            assert!(
+                late > 0.01,
+                "{name}: sustains into silence (late {late:.4})"
+            );
+            assert!(
+                late >= 0.5 * mid,
+                "{name}: sustains away (late {late:.4} vs mid {mid:.4})"
+            );
+        }
+    }
+
+    /// KLS QA: the top register must stay audible — carriers keep full
+    /// volume while only the modulators roll off — and no carrier may carry
+    /// a deep downward right-side roll-off.
+    #[test]
+    fn high_register_carriers_stay_audible_under_kls() {
+        let bank = factory_bank();
+
+        // Static guard: a carrier with a downward right curve (< 2) must not
+        // have a deep roll-off; deep roll-offs belong to modulators only.
+        for p in &bank {
+            let alg = crate::dx7::algorithm::ALGORITHMS[p.algorithm as usize];
+            for (i, op) in p.operators.iter().enumerate() {
+                if alg.carriers[i] && op.kls_right_curve < 2 {
+                    assert!(
+                        op.kls_right_depth <= 12,
+                        "{}: carrier OP{} has right KLS depth {} with curve {} (max 12)",
+                        p.name,
+                        i + 1,
+                        op.kls_right_depth,
+                        op.kls_right_curve
+                    );
+                }
+            }
+        }
+
+        // Acoustic guard: on the bright KLS members, C6 must stay at least
+        // 45% as loud as C4 — tamed brightness, never silenced volume.
+        for name in ["BRIGHT GRAND", "GLOCKENSPIEL", "GLASS EP", "CHIME BELLS"] {
+            let p = find_patch(&bank, name);
+            let c4 = render_mono_note(&p, 60, 0.3);
+            let c6 = render_mono_note(&p, 84, 0.3);
+            let pk4 = c4.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+            let pk6 = c6.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+            assert!(
+                pk6 >= 0.45 * pk4,
+                "{name}: C6 too quiet under KLS ({pk6:.4} vs C4 {pk4:.4})"
+            );
+        }
+    }
+
+    /// Feedback QA: every patch with feedback > 0 must keep its feedback
+    /// operator alive — a silent fb operator makes the feedback path dead.
+    #[test]
+    fn feedback_operator_is_active_and_wired() {
+        for p in factory_bank() {
+            if p.feedback > 0 {
+                let alg = crate::dx7::algorithm::ALGORITHMS[p.algorithm as usize];
+                let fb = &p.operators[alg.fb_src as usize];
+                assert!(
+                    fb.level1 > 0,
+                    "{}: feedback {} but fb operator OP{} is silent",
+                    p.name,
+                    p.feedback,
+                    alg.fb_src + 1
+                );
+            }
         }
     }
 }

@@ -393,7 +393,8 @@ impl OperatorState {
 /// waveform the hardware DX7 uses. Waveforms 2..=32 are a deterministic
 /// harmonic-series extension (sine plus a few low harmonics) for FM
 /// experimentation. Waveforms 33..=35 are sharp digital timbres for the
-/// synth bank: 33 saw, 34 square, 35 pulse (25% duty).
+/// synth bank: 33 saw, 34 square, 35 pulse (25% duty) — all three are
+/// band-limited additive reconstructions, not time-domain comparators.
 pub struct WaveTables {
     tables: Vec<Vec<f32>>,
     pub size: usize,
@@ -481,18 +482,24 @@ fn build_waveform(w: u8) -> Vec<f32> {
             return table;
         }
         35 => {
-            // Pulse, 25% duty: time-domain comparator, DC removed.
+            // Pulse, 25% duty: additive Lanczos-windowed cosine series.
+            // A cosine-only sum is even about phase 0, so the reconstructed
+            // pulse centres on the cycle boundary (high from -d/2 to +d/2)
+            // and is DC-free by construction (no a0 term). Amplitudes
+            // follow the ideal pulse-train Fourier coefficients
+            // sin(π·k·d)/k (constant factor folded away by normalize_peak),
+            // windowed by sinc(k/33) so the top harmonics taper toward zero
+            // instead of folding back as aliasing above Nyquist.
             let duty = 0.25f32;
-            let mut mean = 0.0;
-            for (i, slot) in table.iter_mut().enumerate() {
-                let v = if (i as f32 / WAVE_SIZE as f32) < duty { 1.0 } else { -1.0 };
-                *slot = v;
-                mean += v;
-            }
-            mean /= WAVE_SIZE as f32;
-            for slot in table.iter_mut() {
-                *slot -= mean;
-            }
+            let harmonics: Vec<(u32, f32)> = (1..=32)
+                .map(|k| {
+                    let kf = k as f32;
+                    let win_x = std::f32::consts::PI * kf / 33.0;
+                    let win = win_x.sin() / win_x;
+                    (k, (std::f32::consts::PI * kf * duty).sin() / kf * win)
+                })
+                .collect();
+            synthesize_harmonics_cos(&mut table, &harmonics);
             normalize_peak(&mut table);
             return table;
         }
@@ -533,6 +540,20 @@ fn synthesize_harmonics(table: &mut [f32], harmonics: &[(u32, f32)]) {
         let mut v = 0.0;
         for &(h, a) in harmonics {
             v += a * (h as f32 * x).sin();
+        }
+        *slot = v;
+    }
+}
+
+/// Sum harmonics `a * cos(h * 2πx)` into the table (no normalization).
+/// The cosine basis yields an even, DC-free table — used for the pulse,
+/// whose ideal spectrum centres the duty cycle on phase 0.
+fn synthesize_harmonics_cos(table: &mut [f32], harmonics: &[(u32, f32)]) {
+    for (i, slot) in table.iter_mut().enumerate() {
+        let x = 2.0 * std::f32::consts::PI * (i as f32 / WAVE_SIZE as f32);
+        let mut v = 0.0;
+        for &(h, a) in harmonics {
+            v += a * (h as f32 * x).cos();
         }
         *slot = v;
     }
@@ -956,17 +977,48 @@ mod tests {
     #[test]
     fn pulse_table_shape() {
         let wt = WaveTables::new();
-        // 25% duty: high through the first quarter, low (but not deep —
-        // DC removal leaves an asymmetric ±) for the rest.
-        assert!(wt.sample(35, 0.1) > 0.9, "pulse high: {}", wt.sample(35, 0.1));
-        let low = wt.sample(35, 0.6);
-        assert!(low < -0.25 && low > -0.5, "pulse low out of range: {low}");
-        // DC-free: the cycle mean is zero.
+        // 25% duty centred on phase 0 (cosine series): the peak sits at the
+        // cycle boundary, not at a quarter-cycle like a comparator pulse.
+        let centre = wt.sample(35, 0.0);
+        assert!(centre > 0.85, "pulse centre not near peak: {centre}");
+        // Peak-normalized like the other digital timbres.
+        let peak = (0..1024)
+            .map(|i| wt.sample(35, i as f32 / 1024.0).abs())
+            .fold(0.0f32, |m, v| m.max(v));
+        assert!((peak - 1.0).abs() < 1e-3, "pulse peak {peak}");
+        // DC-free: cosine-only series, cycle mean is zero by construction.
         let mut mean = 0.0;
+        let mut high = 0usize;
         for i in 0..1024 {
-            mean += wt.sample(35, i as f32 / 1024.0);
+            let v = wt.sample(35, i as f32 / 1024.0);
+            mean += v;
+            if v > 0.0 {
+                high += 1;
+            }
         }
         assert!(mean.abs() < 0.01, "pulse has DC offset: {mean}");
+        // ~25% duty: a quarter of the cycle is positive (edges smear by a
+        // couple of percent under the band limit, hence the loose window).
+        let duty = high as f32 / 1024.0;
+        assert!(duty > 0.18 && duty < 0.32, "pulse duty {duty} outside 25% window");
+        // Even symmetry about the cycle: s(p) = s(1 - p).
+        for i in 0..1024 {
+            let p = i as f32 / 1024.0;
+            let a = wt.sample(35, p);
+            let b = wt.sample(35, 1.0 - p);
+            assert!((a - b).abs() < 1e-4, "pulse not even-symmetric at {p}: {a} vs {b}");
+        }
+        // Distinct from the saw and the square.
+        let differs_saw = (0..128).any(|i| {
+            let p = i as f32 / 128.0;
+            (wt.sample(35, p) - wt.sample(33, p)).abs() > 1e-3
+        });
+        assert!(differs_saw, "pulse identical to saw");
+        let differs_square = (0..128).any(|i| {
+            let p = i as f32 / 128.0;
+            (wt.sample(35, p) - wt.sample(34, p)).abs() > 1e-3
+        });
+        assert!(differs_square, "pulse identical to square");
     }
 
     #[test]

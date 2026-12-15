@@ -1,5 +1,5 @@
 {
-  "name": "TOWER_EP",
+  "name": "TOWER EP",
   "group": "e.piano",
   "algorithm": 15,
   "feedback": 4,
@@ -19,18 +19,18 @@
       "rate3": 26,
       "rate4": 34,
       "level1": 77,
-      "level2": 8,
+      "level2": 63,
       "level3": 0,
       "level4": 0,
       "velocity": 5,
       "ams": 0,
       "waveform": 1,
       "rate_scaling": 4,
-      "kls_breakpoint": 43,
+      "kls_breakpoint": 0,
       "kls_left_depth": 0,
-      "kls_right_depth": 26,
+      "kls_right_depth": 0,
       "kls_left_curve": 0,
-      "kls_right_curve": 1
+      "kls_right_curve": 0
     },
     {
       "freq_coarse": 2,

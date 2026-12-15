@@ -1,5 +1,5 @@
 {
-  "name": "WOBBLE_EP",
+  "name": "WOBBLE EP",
   "group": "e.piano",
   "algorithm": 15,
   "feedback": 4,
@@ -19,7 +19,7 @@
       "rate3": 22,
       "rate4": 30,
       "level1": 77,
-      "level2": 8,
+      "level2": 63,
       "level3": 0,
       "level4": 0,
       "velocity": 5,

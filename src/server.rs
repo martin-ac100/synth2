@@ -220,7 +220,7 @@ async fn api_patch(
 }
 
 /// POST /api/operator — set one operator field. `field` accepts either the
-/// numeric index (0..=13) or a name ("freq_coarse", "level2", ...).
+/// numeric index (0..=19) or a name ("freq_coarse", "level2", "kls_bp", ...).
 #[derive(Deserialize)]
 struct OperatorEditRequest {
     op: usize,
@@ -249,6 +249,12 @@ fn operator_field_index(field: &Value) -> Option<usize> {
             "velocity" => Some(11),
             "ams" => Some(12),
             "waveform" => Some(13),
+            "rate_scaling" | "krs" => Some(14),
+            "kls_breakpoint" | "kls_bp" => Some(15),
+            "kls_left_depth" | "kls_ld" => Some(16),
+            "kls_right_depth" | "kls_rd" => Some(17),
+            "kls_left_curve" | "kls_lc" => Some(18),
+            "kls_right_curve" | "kls_rc" => Some(19),
             _ => None,
         },
         _ => None,
@@ -261,10 +267,10 @@ async fn api_operator(
 ) -> Response {
     let field = body.field.and_then(|f| operator_field_index(&f)).or(body.field_idx);
     let Some(field) = field else {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "field: unknown (numeric 0..=13 or name)" }))).into_response();
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "field: unknown (numeric 0..=19 or name)" }))).into_response();
     };
     if field >= crate::edit::OP_FIELDS.len() {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "field: must be 0..=13" }))).into_response();
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "field: must be 0..=19" }))).into_response();
     }
     if body.op >= crate::dx7::patch::NUM_OPS {
         return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "op: must be 0..=5" }))).into_response();

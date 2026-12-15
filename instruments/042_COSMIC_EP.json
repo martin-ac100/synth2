@@ -1,5 +1,5 @@
 {
-  "name": "COSMIC_EP",
+  "name": "COSMIC EP",
   "group": "e.piano",
   "algorithm": 15,
   "feedback": 3,
@@ -19,7 +19,7 @@
       "rate3": 28,
       "rate4": 36,
       "level1": 77,
-      "level2": 8,
+      "level2": 63,
       "level3": 0,
       "level4": 0,
       "velocity": 4,

@@ -1229,7 +1229,7 @@ mod tests {
         app.handle_key(KeyCode::Tab, KeyModifiers::SHIFT);
         assert_eq!(app.sel_field, 0);
         app.handle_key(KeyCode::BackTab, KeyModifiers::NONE);
-        assert_eq!(app.sel_field, 13);
+        assert_eq!(app.sel_field, OP_FIELDS.len() - 1);
     }
 
     #[test]

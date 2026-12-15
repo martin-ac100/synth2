@@ -3,7 +3,7 @@
 use crate::dx7::patch::{NUM_OPS, OperatorPatch, Patch};
 
 /// Editable per-operator fields: (label, min, max).
-pub const OP_FIELDS: [(&str, i32, i32); 14] = [
+pub const OP_FIELDS: [(&str, i32, i32); 20] = [
     ("Freq Coarse", 0, 31),
     ("Freq Fine", 0, 99),
     ("Detune", -7, 7),
@@ -18,6 +18,12 @@ pub const OP_FIELDS: [(&str, i32, i32); 14] = [
     ("Velocity", 0, 7),
     ("Ams · LFO", 0, 3),
     ("Waveform", 0, 35),
+    ("Rate Scaling", 0, 7),
+    ("KLS Break", 0, 99),
+    ("KLS L Depth", 0, 99),
+    ("KLS R Depth", 0, 99),
+    ("KLS L Curve", 0, 3),
+    ("KLS R Curve", 0, 3),
 ];
 
 /// Editable LFO fields: (label, min, max).
@@ -49,6 +55,12 @@ pub fn field_get(op: &OperatorPatch, i: usize) -> i32 {
         11 => op.velocity as i32,
         12 => op.ams as i32,
         13 => op.waveform as i32,
+        14 => op.rate_scaling as i32,
+        15 => op.kls_breakpoint as i32,
+        16 => op.kls_left_depth as i32,
+        17 => op.kls_right_depth as i32,
+        18 => op.kls_left_curve as i32,
+        19 => op.kls_right_curve as i32,
         _ => 0,
     }
 }
@@ -72,6 +84,12 @@ pub fn field_set(op: &mut OperatorPatch, i: usize, v: i32) {
         11 => op.velocity = v as u8,
         12 => op.ams = v as u8,
         13 => op.waveform = v as u8,
+        14 => op.rate_scaling = v as u8,
+        15 => op.kls_breakpoint = v as u8,
+        16 => op.kls_left_depth = v as u8,
+        17 => op.kls_right_depth = v as u8,
+        18 => op.kls_left_curve = v as u8,
+        19 => op.kls_right_curve = v as u8,
         _ => {}
     }
 }
@@ -147,6 +165,14 @@ mod tests {
         assert_eq!(op.detune, 7);
         field_set(&mut op, 2, -99);
         assert_eq!(op.detune, -7);
+        field_set(&mut op, 13, 99);
+        assert_eq!(op.waveform, 35, "waveform clamps at 35 (pulse 25%)");
+        field_set(&mut op, 14, 99);
+        assert_eq!(op.rate_scaling, 7, "KRS depth clamps at 7");
+        field_set(&mut op, 18, 99);
+        assert_eq!(op.kls_left_curve, 3, "KLS curve clamps at 3");
+        field_set(&mut op, 19, 99);
+        assert_eq!(op.kls_right_curve, 3, "KLS curve clamps at 3");
     }
 
     #[test]
