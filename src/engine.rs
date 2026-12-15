@@ -465,6 +465,11 @@ impl Engine {
         }
     }
 
+    /// True while the sustain pedal (CC 64) is latched down.
+    pub fn sustain_down(&self) -> bool {
+        self.sustain
+    }
+
     /// Global pitch bend (semitones; full 14-bit deflection = ±12 here).
     pub fn set_bend(&mut self, semitones: f32) {
         for v in self.voices.iter_mut() {
@@ -474,6 +479,9 @@ impl Engine {
 
     /// All-sounds-off (MIDI CC 123) and panic (CC 124): release everything.
     pub fn all_notes_off(&mut self) {
+        // Panic: stop every voice and reset the pedal latch, so a stuck or
+        // spuriously latched CC64 cannot keep deferring note-offs forever.
+        self.sustain = false;
         for v in self.voices.iter_mut() {
             if v.active && (v.key_held || v.sustained) {
                 v.sustained = false;
@@ -644,6 +652,40 @@ mod tests {
         }
         e.all_notes_off();
         assert!(e.voices.iter().all(|v| !v.key_held));
+    }
+
+    #[test]
+    fn sustain_pedal_defers_note_off() {
+        let mut e = Engine::new(audible_patch());
+        e.set_sustain(true);
+        e.note_on(60, 100);
+        e.note_off(60);
+        // Key released but pedal down: the voice holds its sustain stage.
+        let v = &e.voices[0];
+        assert!(v.active && !v.key_held && v.sustained);
+        assert!(!v.envs.iter().any(|o| o.in_release()));
+        // Lifting the pedal releases it.
+        e.set_sustain(false);
+        assert!(!e.sustain_down());
+        let v = &e.voices[0];
+        assert!(v.envs.iter().any(|o| o.in_release()));
+    }
+
+    #[test]
+    fn all_notes_off_clears_sustain_latch() {
+        // A stuck/spurious CC64 must not be able to defer note-offs forever:
+        // panic (all-notes-off) resets the pedal latch.
+        let mut e = Engine::new(audible_patch());
+        e.set_sustain(true);
+        e.note_on(60, 100);
+        e.note_off(60);
+        assert!(e.sustain_down());
+        e.all_notes_off();
+        assert!(!e.sustain_down());
+        // After the panic, a plain note-off releases normally again.
+        e.note_on(61, 100);
+        e.note_off(61);
+        assert!(e.voices.iter().any(|v| v.envs.iter().any(|o| o.in_release())));
     }
 
     #[test]

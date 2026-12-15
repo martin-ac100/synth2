@@ -44,6 +44,10 @@ pub struct AppState {
     pub preset_index: Mutex<Option<usize>>,
     /// Audition generation counter: supersedes stale audition timers.
     pub audition_gen: AtomicU64,
+    /// Audio-stream diagnostics: periods silenced by engine-lock contention
+    /// and host-reported xruns (both monotonic counters).
+    pub audio_contentions: Option<Arc<AtomicU64>>,
+    pub audio_xruns: Option<Arc<AtomicU64>>,
 }
 
 impl AppState {
@@ -55,6 +59,8 @@ impl AppState {
             patches_dir: PathBuf::from("patches"),
             preset_index: Mutex::new(None),
             audition_gen: AtomicU64::new(0),
+            audio_contentions: None,
+            audio_xruns: None,
         }
     }
 
@@ -119,6 +125,7 @@ async fn api_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let eng = state.engine.lock().unwrap();
     let voices = eng.active_voices();
     let patch = eng.current_patch();
+    let sustain = eng.sustain_down();
     drop(eng);
     let midi = state.midi.lock().unwrap().clone();
     let preset_index = state.preset_index.lock().unwrap().unwrap_or(usize::MAX);
@@ -139,6 +146,9 @@ async fn api_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         "device": state.device,
         "ports": midi.ports.len(),
         "preset_index": if preset_index == usize::MAX { Value::Null } else { json!(preset_index) },
+        "contentions": state.audio_contentions.as_ref().map(|c| c.load(Ordering::Relaxed)).unwrap_or(0),
+        "xruns": state.audio_xruns.as_ref().map(|x| x.load(Ordering::Relaxed)).unwrap_or(0),
+        "sustain": sustain,
     }))
 }
 
@@ -522,7 +532,12 @@ pub fn start(
         println!("synth2-server: midi: {} input port(s)", conns.len());
     }
 
-    let state = Arc::new(AppState::new(engine, midi_status, device));
+    let mut state = AppState::new(engine, midi_status, device);
+    if let Some(a) = audio.as_ref() {
+        state.audio_contentions = Some(a.contentions.clone());
+        state.audio_xruns = Some(a.xruns.clone());
+    }
+    let state = Arc::new(state);
     // Show the matching built-in preset on the GUI when the boot patch is one.
     let boot_name = state.engine.lock().unwrap().current_patch().name.clone();
     if let Some(i) = PRESETS.iter().position(|p| p.name == boot_name) {

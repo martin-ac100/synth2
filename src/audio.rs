@@ -15,7 +15,10 @@ use cpal::{BufferSize, Device, ErrorKind, Stream, StreamConfig, default_host};
 
 use crate::engine::Engine;
 
-/// Preferred output sample rate.
+/// Preferred output sample rate. The pipewire-alsa plugin runs its node
+/// natively at 44.1 kHz on this class of system, so requesting the ALSA
+/// default (often 48 kHz) would only add an internal resample in the
+/// bridge — a measured xrun source under desktop load.
 pub const TARGET_SAMPLE_RATE: u32 = 44100;
 /// Preferred fixed buffer size in frames. 512 frames @ 44.1 kHz gives a
 /// ~11.6 ms output latency; worst-case polyphony renders in well under
@@ -44,6 +47,10 @@ pub struct AudioOut {
     pub channels: u16,
     /// Buffer size in frames the stream actually ended up using.
     pub buffer_frames: u32,
+    /// Periods where the engine lock was contended and silence was emitted.
+    pub contentions: Arc<AtomicU64>,
+    /// Host-reported xruns (stream auto-recovered each time).
+    pub xruns: Arc<AtomicU64>,
 }
 
 impl AudioOut {
@@ -78,14 +85,25 @@ pub fn start(engine: Arc<Mutex<Engine>>, buffer_frames: u32) -> Result<AudioOut,
         }
     }
 
-    let mut attempts: Vec<StreamConfig> = periods
-        .iter()
-        .map(|&f| StreamConfig {
-            channels: 2,
-            sample_rate: TARGET_SAMPLE_RATE,
-            buffer_size: BufferSize::Fixed(f),
-        })
-        .collect();
+    // Prefer the well-tested 44.1 kHz target: the pipewire-alsa plugin runs
+    // its node natively at 44.1 kHz on this class of system, so requesting
+    // the (often different) ALSA default would only add an internal
+    // resample. The device default rate stays as the last-resort fallback.
+    let mut rates: Vec<u32> = vec![TARGET_SAMPLE_RATE];
+    if fallback.sample_rate != TARGET_SAMPLE_RATE {
+        rates.push(fallback.sample_rate);
+    }
+
+    let mut attempts: Vec<StreamConfig> = Vec::new();
+    for &rate in &rates {
+        for &f in &periods {
+            attempts.push(StreamConfig {
+                channels: 2,
+                sample_rate: rate,
+                buffer_size: BufferSize::Fixed(f),
+            });
+        }
+    }
     attempts.push(StreamConfig {
         channels: 2,
         sample_rate: fallback.sample_rate,
@@ -95,7 +113,7 @@ pub fn start(engine: Arc<Mutex<Engine>>, buffer_frames: u32) -> Result<AudioOut,
     let mut last_err = String::new();
     for cfg in attempts {
         match build_stream(&device, engine.clone(), cfg) {
-            Ok((stream, actual_frames)) => {
+            Ok((stream, actual_frames, contentions, xruns)) => {
                 stream
                     .play()
                     .map_err(|e| format!("could not start stream: {e}"))?;
@@ -122,6 +140,8 @@ pub fn start(engine: Arc<Mutex<Engine>>, buffer_frames: u32) -> Result<AudioOut,
                     sample_rate: cfg.sample_rate,
                     channels: cfg.channels,
                     buffer_frames,
+                    contentions,
+                    xruns,
                 });
             }
             Err(e) => last_err = e,
@@ -132,14 +152,15 @@ pub fn start(engine: Arc<Mutex<Engine>>, buffer_frames: u32) -> Result<AudioOut,
 
 /// Construct (but not start) one output stream for the given config.
 ///
-/// Returns the stream plus an atomic that the render callback fills with the
-/// period size (in frames) the host actually hands it — which may differ from
-/// the requested config after PipeWire/ALSA negotiation.
+/// Returns the stream plus atomics the render callback fills: the period size
+/// (in frames) the host actually hands it — which may differ from the
+/// requested config after PipeWire/ALSA negotiation — the number of periods
+/// where engine-lock contention forced silence, and the xrun count.
 fn build_stream(
     device: &Device,
     engine: Arc<Mutex<Engine>>,
     cfg: StreamConfig,
-) -> Result<(Stream, Arc<AtomicU32>), String> {
+) -> Result<(Stream, Arc<AtomicU32>, Arc<AtomicU64>, Arc<AtomicU64>), String> {
     let channels = cfg.channels as usize;
     let sample_rate = cfg.sample_rate;
     // Scratch buffer owned by the callback (one per stream).
@@ -151,6 +172,10 @@ fn build_stream(
     // Actual period size, reported by the first callback invocation.
     let actual_frames = Arc::new(AtomicU32::new(0));
     let actual_frames_cb = actual_frames.clone();
+    // Lock-contention counter: periods where try_lock failed and silence
+    // was emitted (the audible "contention click" source).
+    let contentions = Arc::new(AtomicU64::new(0));
+    let contentions_cb = contentions.clone();
 
     device
         .build_output_stream::<f32, _, _>(
@@ -169,6 +194,7 @@ fn build_stream(
                 let mut eng = match engine.try_lock() {
                     Ok(g) => g,
                     Err(_) => {
+                        contentions_cb.fetch_add(1, Ordering::Relaxed);
                         for s in data.iter_mut() {
                             *s = 0.0;
                         }
@@ -219,7 +245,7 @@ fn build_stream(
             Some(CONSTRUCT_TIMEOUT),
         )
         .map_err(|e| format!("could not open stream: {e}"))
-        .map(|stream| (stream, actual_frames))
+        .map(|stream| (stream, actual_frames, contentions, xruns))
 }
 
 #[cfg(test)]
