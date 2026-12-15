@@ -93,6 +93,7 @@ impl AppState {
             "last_at": midi.last_at,
             "device": self.device,
             "ports": midi.ports.len(),
+            "groups": crate::dx7::GROUPS,
             "presets": presets_json(&self.bank),
             "preset_index": if preset_index == usize::MAX { Value::Null } else { json!(preset_index) },
         })
@@ -467,6 +468,76 @@ async fn api_load(
     }
 }
 
+/// GET /api/patches — list the user-saved patch names in `patches/`, sorted
+/// alphabetically. The stems are the file names without `.json`; the list is
+/// empty when the directory does not exist yet (nothing saved so far).
+async fn api_patches(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let mut patches: Vec<String> = match std::fs::read_dir(&state.patches_dir) {
+        Ok(rd) => rd
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                let path = e.path();
+                if path.extension().and_then(|x| x.to_str()) == Some("json") {
+                    path.file_stem().and_then(|s| s.to_str()).map(|s| s.to_string())
+                } else {
+                    None
+                }
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    patches.sort();
+    Json(json!({ "ok": true, "patches": patches }))
+}
+
+/// POST /api/sustain — latch or unlatch the sustain pedal (CC 64).
+#[derive(Deserialize)]
+struct SustainRequest {
+    down: bool,
+}
+
+async fn api_sustain(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<SustainRequest>,
+) -> impl IntoResponse {
+    let mut eng = state.engine.lock().unwrap();
+    eng.set_sustain(body.down);
+    drop(eng);
+    Json(json!({ "ok": true, "sustain": body.down }))
+}
+
+/// POST /api/mod-wheel — set the mod wheel (CC 1), normalized 0.0..=1.0.
+#[derive(Deserialize)]
+struct ModWheelRequest {
+    value: f32,
+}
+
+async fn api_mod_wheel(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<ModWheelRequest>,
+) -> impl IntoResponse {
+    let mut eng = state.engine.lock().unwrap();
+    eng.set_mod_wheel(body.value);
+    drop(eng);
+    Json(json!({ "ok": true, "value": body.value.clamp(0.0, 1.0) }))
+}
+
+/// POST /api/bend — global pitch bend in semitones (±2 = full MIDI deflection).
+#[derive(Deserialize)]
+struct BendRequest {
+    semitones: f32,
+}
+
+async fn api_bend(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<BendRequest>,
+) -> impl IntoResponse {
+    let mut eng = state.engine.lock().unwrap();
+    eng.set_bend(body.semitones);
+    drop(eng);
+    Json(json!({ "ok": true, "semitones": body.semitones }))
+}
+
 /// The whole state as a single JSON payload is also useful to the TUI; keep
 /// `AppState::state_json` as the single source of truth for `/api/state`.
 
@@ -487,6 +558,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/all-notes-off", post(api_all_notes_off))
         .route("/api/save", post(api_save))
         .route("/api/load", post(api_load))
+        .route("/api/patches", get(api_patches))
+        .route("/api/sustain", post(api_sustain))
+        .route("/api/mod-wheel", post(api_mod_wheel))
+        .route("/api/bend", post(api_bend))
         .route("/api/presets", get(api_presets))
         .route("/api/bank", get(api_bank))
         .with_state(state)
@@ -613,4 +688,100 @@ pub fn presets_json(bank: &[Patch]) -> Vec<Value> {
         .enumerate()
         .map(|(i, p)| json!({ "index": i, "name": p.name, "group": p.group }))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dx7::PRESETS;
+
+    /// Minimal server state: engine with the first legacy preset, the full
+    /// factory bank, no MIDI ports. Audio is never started in tests.
+    fn test_state(patches_dir: PathBuf) -> Arc<AppState> {
+        let engine = Arc::new(Mutex::new(Engine::new(PRESETS[0].clone())));
+        let midi = Arc::new(Mutex::new(MidiStatus::default()));
+        let preset_index = Arc::new(Mutex::new(None));
+        let bank = Arc::new(crate::dx7::factory_bank());
+        let mut state = AppState::new(engine, midi, "test".into(), preset_index, bank);
+        state.patches_dir = patches_dir;
+        Arc::new(state)
+    }
+
+    async fn body_json(resp: Response) -> Value {
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn api_patches_lists_saved_patch_stems_sorted() {
+        let missing = std::env::temp_dir().join("synth2_patches_missing_test");
+        std::fs::remove_dir_all(&missing).ok();
+        let state = test_state(missing.clone());
+        // Missing directory: empty list, not an error.
+        let resp = api_patches(State(state.clone())).await.into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = body_json(resp).await;
+        assert_eq!(v["patches"].as_array().unwrap().len(), 0);
+
+        // Populate the directory: only *.json stems, sorted, non-json ignored.
+        let dir = std::env::temp_dir().join(format!("synth2_patches_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("MY_LEAD.json"), "{}").unwrap();
+        std::fs::write(dir.join("BASS_1.json"), "{}").unwrap();
+        std::fs::write(dir.join("notes.txt"), "x").unwrap();
+        let state = test_state(dir.clone());
+        let resp = api_patches(State(state.clone())).await.into_response();
+        let v = body_json(resp).await;
+        assert_eq!(v["ok"], json!(true));
+        assert_eq!(v["patches"], json!(["BASS_1", "MY_LEAD"]));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn performance_control_endpoints_drive_the_engine() {
+        let state = test_state(std::env::temp_dir().join("synth2_perf_unused"));
+
+        // Sustain latches and unlatches.
+        let resp = api_sustain(State(state.clone()), Json(SustainRequest { down: true }))
+            .await
+            .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(state.engine.lock().unwrap().sustain_down());
+        let resp = api_sustain(State(state.clone()), Json(SustainRequest { down: false }))
+            .await
+            .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(!state.engine.lock().unwrap().sustain_down());
+
+        // Mod wheel: out-of-range values clamp into 0.0..=1.0.
+        let resp = api_mod_wheel(State(state.clone()), Json(ModWheelRequest { value: 0.5 }))
+            .await
+            .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = body_json(resp).await;
+        assert_eq!(v["value"], json!(0.5));
+        let resp = api_mod_wheel(State(state.clone()), Json(ModWheelRequest { value: 3.0 }))
+            .await
+            .into_response();
+        let v = body_json(resp).await;
+        assert_eq!(v["value"], json!(1.0));
+
+        // Bend accepts any semitone range.
+        let resp = api_bend(State(state.clone()), Json(BendRequest { semitones: 1.5 }))
+            .await
+            .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn state_json_exposes_groups_and_preset_groups() {
+        let state = test_state(std::env::temp_dir().join("synth2_state_unused"));
+        let v = state.state_json();
+        assert_eq!(v["groups"], json!(crate::dx7::GROUPS));
+        let presets = v["presets"].as_array().unwrap();
+        assert_eq!(presets.len(), 128);
+        for p in presets {
+            assert!(p["group"].is_string(), "preset {} lacks a group", p["name"]);
+        }
+    }
 }
