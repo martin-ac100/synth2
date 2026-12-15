@@ -110,4 +110,28 @@ impl Client {
     pub fn load(&self, name: &str) -> Option<Value> {
         self.post("/api/load", &serde_json::json!({ "name": name }))
     }
+
+    /// GET /api/patches — saved patch names (stems of `patches/*.json`),
+    /// sorted alphabetically; empty when the server has none saved yet.
+    pub fn patches(&self) -> Vec<String> {
+        self.get("/api/patches")
+            .and_then(|v| v.get("patches").cloned())
+            .and_then(|p| serde_json::from_value(p).ok())
+            .unwrap_or_default()
+    }
+
+    /// POST /api/sustain — latch or unlatch the sustain pedal (CC 64).
+    pub fn sustain(&self, down: bool) -> Option<Value> {
+        self.post("/api/sustain", &serde_json::json!({ "down": down }))
+    }
+
+    /// POST /api/mod-wheel — mod wheel (CC 1), normalized 0.0..=1.0.
+    pub fn mod_wheel(&self, value: f32) -> Option<Value> {
+        self.post("/api/mod-wheel", &serde_json::json!({ "value": value }))
+    }
+
+    /// POST /api/bend — global pitch bend in semitones (±2 = full deflection).
+    pub fn bend(&self, semitones: f32) -> Option<Value> {
+        self.post("/api/bend", &serde_json::json!({ "semitones": semitones }))
+    }
 }

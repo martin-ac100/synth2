@@ -14,7 +14,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Widget};
+use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Widget, Wrap};
 use ratatui::Frame;
 
 use crate::client::Client;
@@ -74,9 +74,19 @@ pub fn waveform_name_of(w: u8) -> &'static str {
         "sine+14", "sine+15", "sine+16", "sine+17", "sine+18", "sine+19",
         "sine+20", "sine+21", "sine+22", "sine+23", "sine+24", "sine+25",
         "sine+26", "sine+27", "sine+28", "sine+29", "sine+30", "sine+31",
-        "sine+32", "saw", "square", "pulse",
+        "sine+32", "saw", "square", "pulse 25%",
     ];
     NAMES[w.min(35) as usize]
+}
+
+/// KLS curve names, indexed 0..=3.
+const KLS_CURVES: [&str; 4] = ["-LIN", "-EXP", "+EXP", "+LIN"];
+
+/// Display the KLS breakpoint byte (0..=99) as the MIDI note the scaling
+/// hinge sits on. The engine hinge is `note = breakpoint + 17`, so byte 43
+/// scales around C4 (MIDI 60).
+pub fn kls_note_name(bp: u8) -> String {
+    crate::midi::note_name((bp as i32 + 17).clamp(0, 127) as u8)
 }
 
 /// Display name for the operator envelope tail — small 4-segment sparkline.
@@ -100,7 +110,7 @@ fn eg_sparkline(op: &OperatorPatch) -> String {
         .collect()
 }
 
-/// Extra hint text for a field value (ratio, cents, wave name).
+/// Extra hint text for a field value (ratio, cents, wave name, KLS note).
 fn field_hint(i: usize, val: i32) -> String {
     match i {
         0 => format!("×{:.1}", Patch::coarse_ratio(val as u8)),
@@ -112,7 +122,34 @@ fn field_hint(i: usize, val: i32) -> String {
         11 => format!("kvs {val}/7"),
         12 => format!("amd {val}/3"),
         13 => waveform_name_of(val as u8).to_string(),
+        15 => format!("hinge {}", kls_note_name(val.clamp(0, 99) as u8)),
+        18 | 19 => KLS_CURVES[val.clamp(0, 3) as usize].to_string(),
         _ => String::new(),
+    }
+}
+
+/// Inline value gauge next to a numeric field:
+/// * unipolar (`lo == 0`): an 8-cell `█`/`░` bar filled proportionally;
+/// * bipolar (`lo < 0`, e.g. Detune -7..+7): a 7-cell centred track
+///   `───●───` whose dot shows the negative/center/positive offset.
+fn value_gauge(val: i32, lo: i32, hi: i32) -> Span<'static> {
+    if lo < 0 && hi > lo {
+        let pos = (((val - lo) as f32 / (hi - lo) as f32) * 6.0).round() as i32;
+        let pos = pos.clamp(0, 6) as usize;
+        let mut s = String::new();
+        for i in 0..7 {
+            s.push(if i == pos { '●' } else { '─' });
+        }
+        Span::styled(format!(" {s}"), Style::new().fg(ACCENT2))
+    } else if hi > 0 {
+        let filled = ((val as f32 / hi as f32) * 8.0).round().clamp(0.0, 8.0) as usize;
+        let mut s = String::new();
+        for i in 0..8 {
+            s.push(if i < filled { '█' } else { '░' });
+        }
+        Span::styled(format!(" {s}"), Style::new().fg(GREEN))
+    } else {
+        Span::raw("")
     }
 }
 
@@ -247,12 +284,48 @@ pub fn edit_scroll_first(panel_height: u16, sel: usize, count: usize) -> usize {
     sel.saturating_sub(visible - 1).min(count - visible)
 }
 
-/// A modal text prompt (save/load).
+/// A modal prompt (save/load/rename/bank browser).
 pub enum Prompt {
     /// Confirm saving the current patch under this file name.
     Save { file: String },
-    /// Type a file name to load.
-    Load { input: String },
+    /// Type a file name to load; `files` is the server's saved-patch list
+    /// (GET /api/patches) and `cursor` highlights one entry while typing
+    /// filters the list.
+    Load { input: String, files: Vec<String>, cursor: usize },
+    /// Rename the current patch (display name).
+    Rename { input: String },
+    /// Interactive bank browser: `group_idx` 0 = ALL, 1..=5 = GROUPS[0..=4];
+    /// `cursor` indexes the filtered list; `filter` is a case-insensitive
+    /// name substring.
+    Bank { group_idx: usize, cursor: usize, filter: String },
+}
+
+/// Bank indices matching a group filter (`group_idx` 0 = all groups,
+/// 1..=5 = [`GROUPS`][0..=4]) and a case-insensitive name filter, in bank
+/// order. Shared by the browser modal and its tests.
+pub fn bank_indices(bank: &[Patch], group_idx: usize, filter: &str) -> Vec<usize> {
+    let filter = filter.to_ascii_lowercase();
+    bank.iter()
+        .enumerate()
+        .filter(|(_, p)| {
+            let group_ok = group_idx == 0
+                || p.group == GROUPS[(group_idx - 1).min(GROUPS.len() - 1)];
+            group_ok && (filter.is_empty() || p.name.to_ascii_lowercase().contains(&filter))
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// Indices into `files` whose name contains `input` (case-insensitive);
+/// an empty `input` matches everything.
+fn filtered_files(files: &[String], input: &str) -> Vec<usize> {
+    let needle = input.to_ascii_lowercase();
+    files
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.to_ascii_lowercase().contains(&needle))
+        .map(|(i, _)| i)
+        .collect()
 }
 
 /// The TUI application state.
@@ -275,7 +348,7 @@ pub struct App {
     pub group: Option<usize>,
     /// Selected operator 0..=5.
     pub sel_op: usize,
-    /// Selected operator field 0..14.
+    /// Selected operator field 0..19.
     pub sel_field: usize,
     /// True when editing LFO fields instead of operator fields.
     pub lfo_mode: bool,
@@ -287,6 +360,16 @@ pub struct App {
     pub quit: bool,
     /// Active modal prompt.
     pub prompt: Option<Prompt>,
+    /// Operator clipboard for copy/paste (Shift+C / Shift+V).
+    pub copied_op: Option<OperatorPatch>,
+    /// Stashed envelope levels of muted operators (Shift+M); `Some` while
+    /// the operator is muted (its four levels are zeroed).
+    pub muted_levels: [Option<[u8; 4]>; 6],
+    /// Sustain pedal latched (Space toggles, CC 64 on the server).
+    pub sustain: bool,
+    /// The note currently held by the QWERTY audition row (toggle: the same
+    /// key releases it again).
+    pub audition_note: Option<u8>,
     /// When the drag was started (for mouse scrub).
     pub drag_start: Option<(i16, i16)>,
     /// Layout stored by the draw loop, used by mouse hit-tests.
@@ -314,6 +397,10 @@ impl App {
             message: "connecting…".into(),
             quit: false,
             prompt: None,
+            copied_op: None,
+            muted_levels: [None, None, None, None, None, None],
+            sustain: false,
+            audition_note: None,
             drag_start: None,
             last_layout: UiLayout::default(),
         }
@@ -425,9 +512,47 @@ impl App {
             KeyCode::Char('G') => self.cycle_group(-1),
             KeyCode::Char('s') => self.open_save_prompt(),
             KeyCode::Char('o') => {
-                self.prompt = Some(Prompt::Load { input: String::new() });
+                // Saved-patch picker: list the server's patches/ contents so
+                // the user can arrow through them or type a filter.
+                let files = self.client.patches();
+                self.prompt = Some(Prompt::Load { input: String::new(), files, cursor: 0 });
             }
             KeyCode::Char('r') => self.audition_note(),
+            // QWERTY audition row: z x c v b n m -> C4 D4 E4 F4 G4 A4 B4.
+            // Toggle: pressing the same key again releases the note.
+            KeyCode::Char(c @ ('z' | 'x' | 'c' | 'v' | 'b' | 'n' | 'm')) => {
+                const MAP: [(char, u8); 7] = [
+                    ('z', 60), ('x', 62), ('c', 64), ('v', 65),
+                    ('b', 67), ('n', 69), ('m', 71),
+                ];
+                let note = MAP.iter().find(|(k, _)| *k == c).map(|(_, n)| *n).unwrap_or(60);
+                self.audition_key(note);
+            }
+            KeyCode::Char(' ') => self.toggle_sustain(),
+            KeyCode::Char('!') => self.panic(),
+            // Fast section jumps: e toggles Rate 1 <-> Level 1, t -> Freq Coarse.
+            KeyCode::Char('e') => {
+                self.lfo_mode = false;
+                self.sel_field = if self.sel_field == 3 { 7 } else { 3 };
+                self.message =
+                    if self.sel_field == 3 { "Rate 1 · A".into() } else { "Level 1".into() };
+            }
+            KeyCode::Char('t') => {
+                self.lfo_mode = false;
+                self.sel_field = 0;
+                self.message = "Freq Coarse".into();
+            }
+            // Shift utilities (lowercase belongs to the audition row).
+            KeyCode::Char('C') => self.copy_op(),
+            KeyCode::Char('V') => self.paste_op(),
+            KeyCode::Char('M') => self.toggle_mute(),
+            KeyCode::Char('N') => {
+                let input = self.patch.name.clone();
+                self.prompt = Some(Prompt::Rename { input });
+            }
+            KeyCode::Char('B') => {
+                self.prompt = Some(Prompt::Bank { group_idx: 0, cursor: 0, filter: String::new() });
+            }
             KeyCode::Esc => {
                 self.lfo_mode = false;
                 self.message = "ready".into();
@@ -444,26 +569,99 @@ impl App {
             }
             KeyCode::Enter => match self.prompt.take() {
                 Some(Prompt::Save { file }) => self.do_save(&file),
-                Some(Prompt::Load { input }) => self.do_load(&input),
+                Some(Prompt::Load { input, .. }) => self.do_load(&input),
+                Some(Prompt::Rename { input }) => self.do_rename(&input),
+                Some(Prompt::Bank { group_idx, cursor, filter }) => {
+                    match bank_indices(&self.bank, group_idx, &filter).get(cursor).copied() {
+                        Some(i) => self.cycle_to(i),
+                        None => self.message = "bank: no match".into(),
+                    }
+                }
                 None => {}
             },
+            // List navigation inside the bank browser and the load picker.
+            KeyCode::Up => self.prompt_move(-1),
+            KeyCode::Down => self.prompt_move(1),
+            KeyCode::Left | KeyCode::Right => {
+                if let Some(Prompt::Bank { group_idx, cursor, .. }) = &mut self.prompt {
+                    let step = if code == KeyCode::Left { -1 } else { 1 };
+                    *group_idx = (*group_idx as i32 + step).rem_euclid((GROUPS.len() + 1) as i32) as usize;
+                    *cursor = 0;
+                }
+            }
             KeyCode::Backspace => match &mut self.prompt {
                 Some(Prompt::Save { file }) => {
                     file.pop();
                 }
-                Some(Prompt::Load { input }) => {
+                Some(Prompt::Load { input, .. }) => {
                     input.pop();
+                }
+                Some(Prompt::Rename { input }) => {
+                    input.pop();
+                }
+                Some(Prompt::Bank { filter, cursor, .. }) => {
+                    filter.pop();
+                    *cursor = 0;
                 }
                 None => {}
             },
             KeyCode::Char(c) => {
-                if !(c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == ' ') {
+                // In the bank browser, 'r' auditions the highlighted patch
+                // instead of extending the filter.
+                if c == 'r' && matches!(self.prompt, Some(Prompt::Bank { .. })) {
+                    if let Some(i) = self.bank_highlight() {
+                        self.cycle_to(i);
+                        self.audition_key(60);
+                    }
+                    return;
+                }
+                if !(c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == ' ' || c == '.') {
                     return;
                 }
                 match &mut self.prompt {
                     Some(Prompt::Save { file }) => file.push(c),
-                    Some(Prompt::Load { input }) => input.push(c),
+                    Some(Prompt::Load { input, cursor, .. }) => {
+                        input.push(c);
+                        *cursor = 0;
+                    }
+                    Some(Prompt::Rename { input }) => input.push(c),
+                    Some(Prompt::Bank { filter, cursor, .. }) => {
+                        filter.push(c);
+                        *cursor = 0;
+                    }
                     None => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Bank-browser index of the highlighted patch (for audition), if any.
+    fn bank_highlight(&self) -> Option<usize> {
+        match &self.prompt {
+            Some(Prompt::Bank { group_idx, cursor, filter }) => {
+                bank_indices(&self.bank, *group_idx, filter).get(*cursor).copied()
+            }
+            _ => None,
+        }
+    }
+
+    /// Move the list cursor in a modal prompt (wrapping): the bank browser
+    /// moves its highlight; the load picker also fills in the typed name.
+    fn prompt_move(&mut self, delta: i32) {
+        match &mut self.prompt {
+            Some(Prompt::Bank { cursor, group_idx, filter }) => {
+                let n = bank_indices(&self.bank, *group_idx, filter).len() as i32;
+                if n > 0 {
+                    *cursor = (*cursor as i32 + delta).rem_euclid(n) as usize;
+                }
+            }
+            Some(Prompt::Load { cursor, files, input }) => {
+                let f = filtered_files(files, input);
+                let n = f.len() as i32;
+                if n > 0 {
+                    *cursor = (*cursor as i32 + delta).rem_euclid(n) as usize;
+                    *input = files[f[*cursor as usize]].clone();
                 }
             }
             _ => {}
@@ -495,16 +693,32 @@ impl App {
             MouseEventKind::Up(MouseButton::Left) => {
                 self.drag_start = None;
             }
-            MouseEventKind::ScrollUp => {
-                let step = if event.modifiers.contains(KeyModifiers::SHIFT) { 5 } else { 1 };
-                let _ = (pos, &layout);
-                self.adjust(step);
-            }
-            MouseEventKind::ScrollDown => {
-                let step = if event.modifiers.contains(KeyModifiers::SHIFT) { 5 } else { 1 };
-                self.adjust(-step);
-            }
+            MouseEventKind::ScrollUp => self.wheel(pos, &layout, 1, event.modifiers),
+            MouseEventKind::ScrollDown => self.wheel(pos, &layout, -1, event.modifiers),
             _ => {}
+        }
+    }
+
+    /// Hover-aware scroll wheel: the panel under the cursor decides what the
+    /// wheel edits — over the operator bank it cycles the selected operator,
+    /// over the algorithm panel it steps the algorithm, over the LFO panel it
+    /// moves the LFO selection, and over the field editor (or anywhere else)
+    /// it scrubs the selected field's value (Shift = ±5).
+    fn wheel(&mut self, pos: (i16, i16), layout: &UiLayout, dir: i32, mods: KeyModifiers) {
+        let p = ratatui::layout::Position::new(pos.0 as u16, pos.1 as u16);
+        if layout.ops.contains(p) {
+            self.lfo_mode = false;
+            self.sel_op = (self.sel_op as i32 + dir).rem_euclid(6) as usize;
+            self.message = format!("OP{}", self.sel_op + 1);
+        } else if layout.alg.contains(p) {
+            self.algo(dir);
+        } else if layout.lfo.contains(p) {
+            self.lfo_mode = true;
+            self.sel_lfo = (self.sel_lfo as i32 + dir).rem_euclid(LFO_FIELDS.len() as i32) as usize;
+            self.message = format!("lfo field {}", self.sel_lfo + 1);
+        } else {
+            let step = if mods.contains(KeyModifiers::SHIFT) { 5 } else { 1 };
+            self.adjust(dir * step);
         }
     }
 
@@ -683,6 +897,87 @@ impl App {
         self.message = "audition C4".into();
     }
 
+    /// QWERTY audition row: toggle `note` — first press sounds it, the same
+    /// key releases it; a different key releases the previous note first.
+    fn audition_key(&mut self, note: u8) {
+        if self.audition_note == Some(note) {
+            let _ = self.client.note(note, 100, false);
+            self.audition_note = None;
+            self.message = format!("audition {} off", crate::midi::note_name(note));
+        } else {
+            if let Some(prev) = self.audition_note {
+                let _ = self.client.note(prev, 100, false);
+            }
+            let _ = self.client.note(note, 100, true);
+            self.audition_note = Some(note);
+            self.message = format!("audition {}", crate::midi::note_name(note));
+        }
+    }
+
+    /// Space: toggle the sustain pedal latches (CC 64 on the server).
+    fn toggle_sustain(&mut self) {
+        self.sustain = !self.sustain;
+        let _ = self.client.sustain(self.sustain);
+        self.message = if self.sustain { "sustain on".into() } else { "sustain off".into() };
+    }
+
+    /// '!': panic — release every voice.
+    fn panic(&mut self) {
+        self.client.all_notes_off();
+        self.audition_note = None;
+        self.message = "panic: all notes off".into();
+    }
+
+    /// Shift+C: copy the selected operator to the clipboard.
+    fn copy_op(&mut self) {
+        self.copied_op = Some(self.patch.operators[self.sel_op.min(5)].clone());
+        self.message = format!("copied OP{}", self.sel_op + 1);
+    }
+
+    /// Shift+V: paste the clipboard onto the selected operator (all fields
+    /// synced to the server).
+    fn paste_op(&mut self) {
+        match self.copied_op {
+            None => self.message = "clipboard empty".into(),
+            Some(op) => {
+                let i = self.sel_op.min(5);
+                self.patch.operators[i] = op;
+                for f in 0..OP_FIELDS.len() {
+                    let _ = self.client.operator(i, f, field_get(&op, f));
+                }
+                self.message = format!("pasted onto OP{}", i + 1);
+            }
+        }
+    }
+
+    /// Shift+M: mute/unmute the selected operator. Muting stashes its four
+    /// envelope levels and zeroes them on the server; unmuting restores.
+    fn toggle_mute(&mut self) {
+        let i = self.sel_op.min(5);
+        let levels = match self.muted_levels[i] {
+            None => {
+                let op = &self.patch.operators[i];
+                let stashed = [op.level1, op.level2, op.level3, op.level4];
+                self.muted_levels[i] = Some(stashed);
+                for f in [7, 8, 9, 10] {
+                    field_set(&mut self.patch.operators[i], f, 0);
+                    let _ = self.client.operator(i, f, 0);
+                }
+                self.message = format!("OP{} muted", i + 1);
+                return;
+            }
+            Some(stashed) => {
+                self.muted_levels[i] = None;
+                stashed
+            }
+        };
+        for (f, v) in [(7, levels[0]), (8, levels[1]), (9, levels[2]), (10, levels[3])] {
+            field_set(&mut self.patch.operators[i], f, v as i32);
+            let _ = self.client.operator(i, f, v as i32);
+        }
+        self.message = format!("OP{} unmuted", i + 1);
+    }
+
     fn open_save_prompt(&mut self) {
         let name = self.patch.name.clone();
         let file = sanitize_name(&name);
@@ -722,6 +1017,17 @@ impl App {
         } else {
             self.message = "load failed".into();
         }
+    }
+
+    fn do_rename(&mut self, name: &str) {
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            self.message = "rename: name required".into();
+            return;
+        }
+        self.patch.name = name.clone();
+        let _ = self.client.patch(&serde_json::json!({ "name": name }));
+        self.message = format!("renamed {}", name);
     }
 }
 
@@ -828,6 +1134,12 @@ fn draw_header(app: &App, f: &mut Frame, area: Rect) {
     if let Some(label) = group_label {
         spans.push(Span::styled(label, Style::new().fg(ACCENT)));
     }
+    if app.sustain {
+        spans.push(Span::styled(
+            "│ SUSTAIN ",
+            Style::new().fg(ACCENT2).add_modifier(Modifier::BOLD),
+        ));
+    }
     if !app.device.is_empty() {
         spans.push(Span::styled(
             format!("│ {} ", app.device),
@@ -878,12 +1190,49 @@ fn draw_operators(app: &App, f: &mut Frame, area: Rect, _rows: &[Rect]) {
         if fb {
             spans.push(Span::styled("FB ", Style::new().fg(RED).bg(if selected { SEL } else { PANEL })));
         }
+        if app.muted_levels[i].is_some() {
+            spans.push(Span::styled(
+                "[MUTE] ",
+                Style::new().fg(RED).add_modifier(Modifier::BOLD).bg(if selected { SEL } else { PANEL }),
+            ));
+        }
         lines.push(Line::from(spans));
     }
     let block = panel("OPERATORS");
     let inner = block.inner(area);
     f.render_widget(block, area);
     f.render_widget(Paragraph::new(lines), inner);
+}
+
+/// Greedy upstream chain from operator `start`: follow single modulators
+/// into a `" ← n"` string; stop at branching points (`" ← a, b"`) or roots.
+/// Returns the chain text and whether the chain ends on the feedback
+/// operator (self-feedback, marked `[FB]` in the panel).
+fn algo_chain(alg: &crate::dx7::algorithm::Algorithm, start: usize) -> (String, bool) {
+    let mut out = String::new();
+    let mut cur = start;
+    let mut seen = [false; 6];
+    seen[cur] = true;
+    let mut ends_at_fb = false;
+    loop {
+        let mods: Vec<usize> = (0..6)
+            .filter(|j| !seen[*j] && alg.mod_matrix[cur][*j])
+            .collect();
+        if mods.is_empty() {
+            ends_at_fb = cur == alg.fb_src as usize;
+            break;
+        }
+        if mods.len() == 1 {
+            out.push_str(&format!(" ← {}", mods[0] + 1));
+            seen[mods[0]] = true;
+            cur = mods[0];
+        } else {
+            let names: Vec<String> = mods.iter().map(|m| format!("{}", m + 1)).collect();
+            out.push_str(&format!(" ← {}", names.join(",")));
+            break;
+        }
+    }
+    (out, ends_at_fb)
 }
 
 fn draw_algorithm(f: &mut Frame, area: Rect, patch: &Patch) {
@@ -899,38 +1248,45 @@ fn draw_algorithm(f: &mut Frame, area: Rect, patch: &Patch) {
             format!("fb {} ", patch.feedback),
             Style::new().fg(if patch.feedback > 0 { RED } else { DIM }),
         ),
-        Span::styled("│ j→i ", Style::new().fg(DIM)),
     ]));
-    let mut hdr = vec![Span::styled("     ", Style::new())];
-    for j in 0..6 {
-        hdr.push(Span::styled(format!("{} ", j + 1), Style::new().fg(DIM)));
-    }
-    lines.push(Line::from(hdr));
-    for i in 0..6 {
-        let mut row = vec![Span::styled(format!("OP{} ", i + 1), Style::new().fg(TEXT))];
-        for j in 0..6 {
-            if alg.mod_matrix[i][j] {
-                row.push(Span::styled(" ●", Style::new().fg(ACCENT2)));
-                row.push(Span::styled(" ", Style::new()));
-            } else {
-                row.push(Span::styled(" ·", Style::new().fg(BORDER)));
-                row.push(Span::styled(" ", Style::new()));
-            }
+    // One readable signal chain per carrier: CAR 1 ← 2 ← 3 [FB].
+    for c in 0..6 {
+        if !alg.carriers[c] {
+            continue;
         }
-        let tag = if alg.carriers[i] {
-            Span::styled("▶", Style::new().fg(GREEN))
-        } else if alg.fb_src as usize == i {
-            Span::styled("↺", Style::new().fg(RED))
-        } else {
-            Span::styled(" ", Style::new())
-        };
-        row.push(tag);
-        lines.push(Line::from(row));
+        let (chain, ends_fb) = algo_chain(&alg, c);
+        let mut spans = vec![Span::styled(
+            format!("CAR {}{}", c + 1, chain),
+            Style::new().fg(GREEN),
+        )];
+        if ends_fb && patch.feedback > 0 {
+            spans.push(Span::styled(
+                " [FB]",
+                Style::new().fg(RED).add_modifier(Modifier::BOLD),
+            ));
+        }
+        lines.push(Line::from(spans));
     }
+    let carriers: Vec<String> = (0..6)
+        .filter(|c| alg.carriers[*c])
+        .map(|c| format!("{}", c + 1))
+        .collect();
+    lines.push(Line::from(Span::styled(
+        format!(
+            "Carriers: {} | FB: OP{}→OP{}",
+            carriers.join(", "),
+            alg.fb_src + 1,
+            alg.fb_dst + 1
+        ),
+        Style::new().fg(DIM),
+    )));
     let block = panel("ALGORITHM");
     let inner = block.inner(area);
     f.render_widget(block, area);
-    f.render_widget(Paragraph::new(lines), inner);
+    f.render_widget(
+        Paragraph::new(lines).wrap(Wrap { trim: true }),
+        inner,
+    );
 }
 
 fn draw_editor(app: &App, f: &mut Frame, area: Rect, _rows: &[Rect]) {
@@ -950,7 +1306,7 @@ fn draw_editor(app: &App, f: &mut Frame, area: Rect, _rows: &[Rect]) {
     let last = (first + visible).min(fields.len());
     let mut lines: Vec<Line> = Vec::with_capacity(last - first);
     for i in first..last {
-        let &(label, _, hi) = &fields[i];
+        let &(label, lo, hi) = &fields[i];
         let val = if app.lfo_mode {
             lfo_get(&app.patch, i)
         } else {
@@ -982,13 +1338,17 @@ fn draw_editor(app: &App, f: &mut Frame, area: Rect, _rows: &[Rect]) {
                 Style::new().fg(ACCENT2).bg(if selected { SEL } else { PANEL }),
             ),
             Span::styled(format!(" {:>3}", hi), Style::new().fg(DIM).bg(if selected { SEL } else { PANEL })),
+            value_gauge(val, lo, hi),
             Span::styled(format!("  {hint}"), style.fg(DIM)),
         ]));
     }
     let block = panel(&title);
     let inner = block.inner(area);
     f.render_widget(block, area);
-    f.render_widget(Paragraph::new(lines), inner);
+    f.render_widget(
+        Paragraph::new(lines).wrap(Wrap { trim: true }),
+        inner,
+    );
 }
 
 /// Paint a single cell of the envelope graph. `x_px`/`y_px` are 0-based
@@ -1087,7 +1447,7 @@ fn draw_voice_lfo(app: &App, f: &mut Frame, area: Rect, _rows: &[Rect]) {
     let last = (first + visible).min(LFO_FIELDS.len());
     let mut lines: Vec<Line> = Vec::with_capacity(last - first);
     for i in first..last {
-        let (label, _, hi) = LFO_FIELDS[i];
+        let (label, lo, hi) = LFO_FIELDS[i];
         let val = lfo_get(patch, i);
         let selected = app.lfo_mode && app.sel_lfo == i;
         let style = if selected {
@@ -1100,21 +1460,31 @@ fn draw_voice_lfo(app: &App, f: &mut Frame, area: Rect, _rows: &[Rect]) {
             4 => LFO_WAVE_NAMES[val.clamp(0, 5) as usize].to_string(),
             _ => String::new(),
         };
-        lines.push(Line::from(vec![
+        let mut spans = vec![
             Span::styled(format!(" {:<9}", label), style),
             Span::styled(format!("{:>3}", val), Style::new().fg(ACCENT2).bg(if selected { SEL } else { PANEL })),
             Span::styled(format!(" {:>3}", hi), Style::new().fg(DIM).bg(if selected { SEL } else { PANEL })),
-            Span::styled(format!("  {detail}"), style.fg(DIM)),
-        ]));
+            value_gauge(val, lo, hi),
+        ];
+        // The detail column only appears when the panel is wide enough —
+        // the gauge already conveys the value.
+        let inner_w = area.width.saturating_sub(2) as i32;
+        if !detail.is_empty() && inner_w >= 26 + detail.chars().count() as i32 + 1 {
+            spans.push(Span::styled(format!("  {detail}"), style.fg(DIM)));
+        }
+        lines.push(Line::from(spans));
     }
     let block = panel("VOICE / LFO");
     let inner = block.inner(area);
     f.render_widget(block, area);
-    f.render_widget(Paragraph::new(lines), inner);
+    f.render_widget(
+        Paragraph::new(lines).wrap(Wrap { trim: true }),
+        inner,
+    );
 }
 
 fn draw_footer(app: &App, f: &mut Frame, area: Rect) {
-    let help = "1-6 op · Tab field · ←→ ±1 · ↑↓ ±5 · [ ] alg · f/F fb · l lfo · +/- vol · g/G group · ,. preset · s save · o load · r audition · q quit · mouse: click/scroll/drag";
+    let help = "1-6 op · Tab field · ←→↑↓ edit · [ ] alg · f/F fb · l lfo · +/- vol · g/G grp · ,. preset · s/o save/load · r aud · zxcvbnm notes · Space sus · ⇧C/V copy/paste · ⇧M mute · ⇧N rename · ⇧B bank · ! panic · q quit";
     let [help_area, msg_area] = Layout::horizontal([Constraint::Min(20), Constraint::Length(44)])
         .areas(area);
     f.render_widget(
@@ -1130,9 +1500,121 @@ fn draw_footer(app: &App, f: &mut Frame, area: Rect) {
     );
 }
 
+/// Body lines + title for the active modal prompt (list prompts include
+/// their selectable entries).
+fn build_prompt_body(app: &App) -> Option<(String, Vec<Line<'_>>)> {
+    match &app.prompt {
+        Some(Prompt::Save { file }) => Some((
+            "SAVE PATCH".to_string(),
+            vec![
+                Line::from(format!("Save as patches/{file}.json")),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "Type name · Enter = save · Esc = cancel",
+                    Style::new().fg(DIM),
+                )),
+            ],
+        )),
+        Some(Prompt::Load { input, files, cursor }) => {
+            let f = filtered_files(files, input);
+            let mut lines = vec![
+                Line::from(format!("patches/{input}.json")),
+                Line::from(""),
+            ];
+            // Up to five filtered entries around the cursor.
+            let start = cursor.saturating_sub(2).min(f.len().saturating_sub(5));
+            for (row, &fi) in f.iter().skip(start).take(5).enumerate() {
+                let at_cursor = row + start == *cursor;
+                let style = if at_cursor {
+                    Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::new().fg(TEXT)
+                };
+                lines.push(Line::from(Span::styled(
+                    format!("{}{}", if at_cursor { "▸ " } else { "  " }, files[fi]),
+                    style,
+                )));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "{} saved · ↑/↓ pick · type = filter · Enter load · Esc cancel",
+                    f.len()
+                ),
+                Style::new().fg(DIM),
+            )));
+            Some(("LOAD PATCH".to_string(), lines))
+        }
+        Some(Prompt::Rename { input }) => Some((
+            "RENAME PATCH".to_string(),
+            vec![
+                Line::from(format!("patches/{}.json", sanitize_name(input))),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "Type name · Enter = rename · Esc = cancel",
+                    Style::new().fg(DIM),
+                )),
+            ],
+        )),
+        Some(Prompt::Bank { group_idx, cursor, filter }) => {
+            // Group tabs: ALL + one per instrument group.
+            let mut tabs = vec![Span::styled(" ", Style::new())];
+            let mut names: Vec<String> = vec!["ALL".to_string()];
+            names.extend(GROUPS.iter().map(|g| g.to_uppercase()));
+            for (g, n) in names.iter().enumerate() {
+                let style = if g == *group_idx {
+                    Style::new().fg(BG).bg(ACCENT).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::new().fg(DIM)
+                };
+                tabs.push(Span::styled(format!(" {n} "), style));
+            }
+            let idxs = bank_indices(&app.bank, *group_idx, filter);
+            let mut lines = vec![Line::from(tabs), Line::from("")];
+            // Up to eight entries around the cursor.
+            let start = cursor.saturating_sub(4).min(idxs.len().saturating_sub(8));
+            for (row, &bi) in idxs.iter().skip(start).take(8).enumerate() {
+                let p = &app.bank[bi];
+                let at_cursor = row + start == *cursor;
+                let style = if at_cursor {
+                    Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::new().fg(TEXT)
+                };
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "{}{:<26} {}",
+                        if at_cursor { "▸ " } else { "  " },
+                        p.name,
+                        p.group.to_uppercase()
+                    ),
+                    style,
+                )));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "{} of {} · ↑/↓ pick · ←/→ group · r audition · type filter · Enter load · Esc close",
+                    idxs.len(),
+                    app.bank.len()
+                ),
+                Style::new().fg(DIM),
+            )));
+            Some(("BANK BROWSER".to_string(), lines))
+        }
+        None => None,
+    }
+}
+
 fn draw_prompt(app: &App, f: &mut Frame, area: Rect) {
-    let w = 56u16.min(area.width.saturating_sub(4));
-    let h = 7u16;
+    // List prompts need more rows than the simple text ones.
+    let (w, h) = match &app.prompt {
+        Some(Prompt::Bank { .. }) => (68u16, 16u16),
+        Some(Prompt::Load { .. }) => (56u16, 12u16),
+        _ => (56u16, 7u16),
+    };
+    let w = w.min(area.width.saturating_sub(4));
+    let h = h.min(area.height.saturating_sub(2));
     let popup = Rect {
         x: area.x + (area.width.saturating_sub(w)) / 2,
         y: area.y + (area.height.saturating_sub(h)) / 2,
@@ -1143,16 +1625,8 @@ fn draw_prompt(app: &App, f: &mut Frame, area: Rect) {
         Block::new().style(Style::new().bg(Color::Rgb(17, 17, 27))),
         area,
     );
-    let (title, body) = match &app.prompt {
-        Some(Prompt::Save { file }) => (
-            "SAVE PATCH".to_string(),
-            format!("Save as patches/{file}.json\n\nType name · Enter = save · Esc = cancel"),
-        ),
-        Some(Prompt::Load { input }) => (
-            "LOAD PATCH".to_string(),
-            format!("patches/{input}.json\n\nType name · Enter = load · Esc = cancel"),
-        ),
-        None => return,
+    let Some((title, lines)) = build_prompt_body(app) else {
+        return;
     };
     let block = Block::new()
         .borders(Borders::ALL)
@@ -1165,7 +1639,10 @@ fn draw_prompt(app: &App, f: &mut Frame, area: Rect) {
         )]));
     let inner = block.inner(popup);
     f.render_widget(block, popup);
-    f.render_widget(Paragraph::new(body), inner);
+    f.render_widget(
+        Paragraph::new(lines).wrap(Wrap { trim: true }),
+        inner,
+    );
 }
 
 // ────────────────────────────────────────────── event mapping ---
@@ -1217,7 +1694,7 @@ mod tests {
         }
         assert_eq!(waveform_name_of(33), "saw");
         assert_eq!(waveform_name_of(34), "square");
-        assert_eq!(waveform_name_of(35), "pulse");
+        assert_eq!(waveform_name_of(35), "pulse 25%");
     }
 
     #[test]
@@ -1376,5 +1853,274 @@ mod tests {
         assert_eq!(app.patch.feedback, 2); // 3 -> 2
         app.handle_key(KeyCode::Char('F'), KeyModifiers::NONE);
         assert_eq!(app.patch.feedback, 3);
+    }
+
+    #[test]
+    fn kls_note_name_uses_the_engine_hinge() {
+        // The engine hinge sits at MIDI note = breakpoint + 17, so byte 43
+        // scales around C4 (MIDI 60).
+        assert_eq!(kls_note_name(43), "C4");
+        assert_eq!(kls_note_name(26), "G2"); // 26 + 17 = 43 = G2
+        assert_eq!(kls_note_name(0), crate::midi::note_name(17));
+        assert_eq!(kls_note_name(99), crate::midi::note_name(116));
+    }
+
+    fn scroll(col: u16, row: u16, up: bool, shift: bool) -> MouseEvent {
+        MouseEvent {
+            kind: if up {
+                MouseEventKind::ScrollUp
+            } else {
+                MouseEventKind::ScrollDown
+            },
+            column: col,
+            row: row,
+            modifiers: if shift {
+                KeyModifiers::SHIFT
+            } else {
+                KeyModifiers::NONE
+            },
+        }
+    }
+
+    fn test_layout() -> UiLayout {
+        UiLayout {
+            header: Rect::new(0, 30, 80, 1),
+            footer: Rect::new(0, 31, 80, 1),
+            ops: Rect::new(0, 0, 20, 8),
+            alg: Rect::new(0, 8, 20, 8),
+            edit: Rect::new(20, 0, 40, 20),
+            eg: Rect::new(20, 20, 20, 8),
+            lfo: Rect::new(40, 20, 20, 8),
+            ops_rows: vec![],
+            edit_rows: vec![],
+            lfo_rows: vec![],
+        }
+    }
+
+    #[test]
+    fn hover_wheel_routes_per_panel() {
+        let mut app = offline_app();
+        app.last_layout = test_layout();
+
+        // Over ops: cycle the selected operator and exit lfo mode.
+        app.lfo_mode = true;
+        app.sel_op = 2;
+        app.handle_mouse(scroll(2, 2, true, false));
+        assert_eq!(app.sel_op, 3);
+        assert!(!app.lfo_mode);
+        app.handle_mouse(scroll(2, 2, false, false));
+        assert_eq!(app.sel_op, 2);
+        // Wraps around the bank.
+        app.sel_op = 0;
+        app.handle_mouse(scroll(2, 2, false, false));
+        assert_eq!(app.sel_op, 5);
+
+        // Over alg: step the algorithm.
+        let a0 = app.patch.algorithm;
+        app.handle_mouse(scroll(2, 10, true, false));
+        assert_eq!(app.patch.algorithm, a0 + 1);
+        app.handle_mouse(scroll(2, 10, false, false));
+        assert_eq!(app.patch.algorithm, a0);
+
+        // Over edit: scrub the selected field value (Shift = ±5).
+        app.sel_op = 0;
+        app.sel_field = 3; // Rate 1 · A, 0..=99
+        app.patch.operators[0].rate1 = 10;
+        app.handle_mouse(scroll(25, 5, true, false));
+        assert_eq!(field_get(&app.patch.operators[0], 3), 11);
+        app.handle_mouse(scroll(25, 5, true, true));
+        assert_eq!(field_get(&app.patch.operators[0], 3), 16);
+        app.handle_mouse(scroll(25, 5, false, false));
+        assert_eq!(field_get(&app.patch.operators[0], 3), 15);
+
+        // Over lfo: move the LFO selection and enter lfo mode.
+        app.sel_lfo = 0;
+        app.handle_mouse(scroll(45, 22, true, false));
+        assert!(app.lfo_mode);
+        assert_eq!(app.sel_lfo, 1);
+    }
+
+    #[test]
+    fn copy_paste_operator_roundtrip() {
+        let mut app = offline_app();
+        app.sel_op = 0;
+        app.patch.operators[0].freq_coarse = 4;
+        app.patch.operators[0].level1 = 90;
+        app.handle_key(KeyCode::Char('C'), KeyModifiers::SHIFT);
+        assert!(app.copied_op.is_some());
+        app.sel_op = 2;
+        app.handle_key(KeyCode::Char('V'), KeyModifiers::SHIFT);
+        assert_eq!(app.patch.operators[2].freq_coarse, 4);
+        assert_eq!(app.patch.operators[2].level1, 90);
+        // Pasting with an empty clipboard is a no-op.
+        let mut app2 = offline_app();
+        app2.handle_key(KeyCode::Char('V'), KeyModifiers::SHIFT);
+        assert_eq!(app2.message, "clipboard empty");
+    }
+
+    #[test]
+    fn mute_toggle_stashes_and_restores_levels() {
+        let mut app = offline_app();
+        app.sel_op = 1;
+        app.patch.operators[1].level1 = 70;
+        app.patch.operators[1].level2 = 50;
+        app.handle_key(KeyCode::Char('M'), KeyModifiers::SHIFT);
+        assert!(app.muted_levels[1].is_some());
+        assert_eq!(app.patch.operators[1].level1, 0);
+        assert_eq!(app.patch.operators[1].level2, 0);
+        app.handle_key(KeyCode::Char('M'), KeyModifiers::SHIFT);
+        assert!(app.muted_levels[1].is_none());
+        assert_eq!(app.patch.operators[1].level1, 70);
+        assert_eq!(app.patch.operators[1].level2, 50);
+    }
+
+    #[test]
+    fn space_toggles_sustain() {
+        let mut app = offline_app();
+        app.handle_key(KeyCode::Char(' '), KeyModifiers::NONE);
+        assert!(app.sustain);
+        app.handle_key(KeyCode::Char(' '), KeyModifiers::NONE);
+        assert!(!app.sustain);
+    }
+
+    #[test]
+    fn bang_panics_and_clears_audition() {
+        let mut app = offline_app();
+        app.audition_note = Some(60);
+        app.handle_key(KeyCode::Char('!'), KeyModifiers::NONE);
+        assert_eq!(app.audition_note, None);
+        assert_eq!(app.message, "panic: all notes off");
+    }
+
+    #[test]
+    fn qwerty_audition_row_toggles_notes() {
+        let mut app = offline_app();
+        // z = C4, m = B4.
+        app.handle_key(KeyCode::Char('z'), KeyModifiers::NONE);
+        assert_eq!(app.audition_note, Some(60));
+        // Same key again releases it.
+        app.handle_key(KeyCode::Char('z'), KeyModifiers::NONE);
+        assert_eq!(app.audition_note, None);
+        app.handle_key(KeyCode::Char('m'), KeyModifiers::NONE);
+        assert_eq!(app.audition_note, Some(71));
+        // A different key releases the previous note first.
+        app.handle_key(KeyCode::Char('c'), KeyModifiers::NONE);
+        assert_eq!(app.audition_note, Some(64));
+    }
+
+    #[test]
+    fn section_jumps_e_and_t() {
+        let mut app = offline_app();
+        app.sel_field = 0;
+        app.handle_key(KeyCode::Char('e'), KeyModifiers::NONE);
+        assert_eq!(app.sel_field, 3); // Rate 1 · A
+        app.handle_key(KeyCode::Char('e'), KeyModifiers::NONE);
+        assert_eq!(app.sel_field, 7); // Level 1
+        app.handle_key(KeyCode::Char('e'), KeyModifiers::NONE);
+        assert_eq!(app.sel_field, 3);
+        app.handle_key(KeyCode::Char('t'), KeyModifiers::NONE);
+        assert_eq!(app.sel_field, 0); // Freq Coarse
+    }
+
+    #[test]
+    fn bank_browser_filters_by_group_and_name() {
+        let bank = factory_bank();
+        // Group 0 = all; group 1 = piano.
+        assert_eq!(bank_indices(&bank, 0, "").len(), 128);
+        let piano = bank_indices(&bank, 1, "");
+        assert_eq!(
+            piano.len(),
+            bank.iter().filter(|p| p.group == "piano").count()
+        );
+        // Name filter: case-insensitive substring, scoped by group.
+        let scoped = bank_indices(&bank, 1, "grand");
+        assert!(!scoped.is_empty());
+        assert!(
+            scoped
+                .iter()
+                .all(|&i| bank[i].group == "piano"
+                    && bank[i].name.to_lowercase().contains("grand"))
+        );
+    }
+
+    #[test]
+    fn bank_prompt_opens_filters_and_loads() {
+        let mut app = offline_app();
+        app.handle_key(KeyCode::Char('B'), KeyModifiers::SHIFT);
+        assert!(matches!(app.prompt, Some(Prompt::Bank { .. })));
+        // Typing filters the list and resets the cursor. (No 'r': it is the
+        // audition key inside the browser.)
+        for c in "piano".chars() {
+            app.handle_key(KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        match &app.prompt {
+            Some(Prompt::Bank { filter, cursor, group_idx }) => {
+                assert_eq!(filter, "piano");
+                assert_eq!(*cursor, 0);
+                assert_eq!(*group_idx, 0);
+            }
+            _ => panic!("bank prompt closed unexpectedly"),
+        }
+        // ←/→ switch groups.
+        app.handle_key(KeyCode::Right, KeyModifiers::NONE);
+        match &app.prompt {
+            Some(Prompt::Bank { group_idx, .. }) => assert_eq!(*group_idx, 1),
+            _ => panic!("bank prompt closed unexpectedly"),
+        }
+        // Enter loads the highlighted instrument.
+        app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.prompt.is_none());
+        assert_eq!(app.patch.group, "piano");
+    }
+
+    #[test]
+    fn rename_prompt_renames_the_patch() {
+        let mut app = offline_app();
+        app.patch.name = "OLD NAME".to_string();
+        app.handle_key(KeyCode::Char('N'), KeyModifiers::SHIFT);
+        assert!(matches!(app.prompt, Some(Prompt::Rename { .. })));
+        // Clear the pre-filled name, then type a new one (dots allowed).
+        for _ in 0..8 {
+            app.handle_key(KeyCode::Backspace, KeyModifiers::NONE);
+        }
+        for c in "NEW.NAME".chars() {
+            app.handle_key(KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.prompt.is_none());
+        assert_eq!(app.patch.name, "NEW.NAME");
+        assert_eq!(app.message, "renamed NEW.NAME");
+    }
+
+    #[test]
+    fn ui_renders_in_every_mode_without_panic() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut app = offline_app();
+        app.refresh();
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        // Dashboard in operator mode.
+        term.draw(|f| ui(&mut app, f)).unwrap();
+        // LFO mode.
+        app.handle_key(KeyCode::Char('l'), KeyModifiers::NONE);
+        term.draw(|f| ui(&mut app, f)).unwrap();
+        app.handle_key(KeyCode::Char('l'), KeyModifiers::NONE);
+        // Bank browser: open, filter, draw.
+        app.handle_key(KeyCode::Char('B'), KeyModifiers::SHIFT);
+        term.draw(|f| ui(&mut app, f)).unwrap();
+        for c in "piano".chars() {
+            app.handle_key(KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        term.draw(|f| ui(&mut app, f)).unwrap();
+        app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+        // Load picker (empty saved list), rename and save prompts.
+        app.handle_key(KeyCode::Char('o'), KeyModifiers::NONE);
+        term.draw(|f| ui(&mut app, f)).unwrap();
+        app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+        app.handle_key(KeyCode::Char('N'), KeyModifiers::SHIFT);
+        term.draw(|f| ui(&mut app, f)).unwrap();
+        app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+        app.handle_key(KeyCode::Char('s'), KeyModifiers::NONE);
+        term.draw(|f| ui(&mut app, f)).unwrap();
     }
 }
