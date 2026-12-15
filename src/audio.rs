@@ -6,7 +6,7 @@
 //! appears in the PipeWire graph without needing cpal's pipewire feature
 //! (which requires libclang to build).
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -17,12 +17,14 @@ use crate::engine::Engine;
 
 /// Preferred output sample rate.
 pub const TARGET_SAMPLE_RATE: u32 = 44100;
-/// Preferred fixed buffer size in frames. 2048 frames @ 44.1 kHz gives the
-/// render callback a ~46 ms budget: worst-case polyphony (24 voices) renders
-/// in ~14 ms even in a debug build, so ~3x headroom remains for scheduler
-/// jitter, browser polling and momentarily contended engine locks — none of
-/// which can turn into an ALSA/PipeWire underrun (xrun).
-pub const BUFFER_FRAMES: u32 = 2048;
+/// Preferred fixed buffer size in frames. 512 frames @ 44.1 kHz gives a
+/// ~11.6 ms output latency; worst-case polyphony renders in well under
+/// 1 ms per period even in a debug build, so scheduler jitter and browser
+/// polling stay far inside the period budget. Larger periods remain as
+/// fallbacks for devices/servers that cannot honour a small quantum.
+pub const BUFFER_FRAMES: u32 = 512;
+/// Fallback periods tried, in order, when the preferred one is rejected.
+const BUFFER_FALLBACKS: [u32; 3] = [1024, 2048, 0]; // 0 = device default
 /// How many xruns between repeated log lines once reporting starts.
 const XRUN_LOG_EVERY: u64 = 25;
 /// Transient xruns during stream negotiation right after start are normal
@@ -40,13 +42,23 @@ pub struct AudioOut {
     pub device_name: String,
     pub sample_rate: u32,
     pub channels: u16,
+    /// Buffer size in frames the stream actually ended up using.
+    pub buffer_frames: u32,
+}
+
+impl AudioOut {
+    /// Output latency of the negotiated buffer, in milliseconds.
+    pub fn latency_ms(&self) -> f32 {
+        1000.0 * self.buffer_frames as f32 / self.sample_rate as f32
+    }
 }
 
 /// Build and start an output stream rendering `engine`.
 ///
-/// Tries the ideal config (stereo, 44.1 kHz, fixed 1024-frame buffer) and
-/// falls back to the device's default configuration if that is unsupported.
-pub fn start(engine: Arc<Mutex<Engine>>) -> Result<AudioOut, String> {
+/// Tries the ideal config (stereo, 44.1 kHz, fixed buffer of `buffer_frames`,
+/// or [`BUFFER_FRAMES`] when 0) with progressively larger fallback periods,
+/// then the device's default configuration if none of those is supported.
+pub fn start(engine: Arc<Mutex<Engine>>, buffer_frames: u32) -> Result<AudioOut, String> {
     let host = default_host();
     let device = host
         .default_output_device()
@@ -58,31 +70,58 @@ pub fn start(engine: Arc<Mutex<Engine>>) -> Result<AudioOut, String> {
         .map_err(|e| format!("device '{device_name}' has no usable output config: {e}"))?
         .config();
 
-    let attempts = [
-        StreamConfig {
+    let preferred = if buffer_frames == 0 { BUFFER_FRAMES } else { buffer_frames };
+    let mut periods: Vec<u32> = vec![preferred];
+    for &f in &BUFFER_FALLBACKS {
+        if f != 0 && f != preferred {
+            periods.push(f);
+        }
+    }
+
+    let mut attempts: Vec<StreamConfig> = periods
+        .iter()
+        .map(|&f| StreamConfig {
             channels: 2,
             sample_rate: TARGET_SAMPLE_RATE,
-            buffer_size: BufferSize::Fixed(BUFFER_FRAMES),
-        },
-        StreamConfig {
-            channels: 2,
-            sample_rate: fallback.sample_rate,
-            buffer_size: BufferSize::Default,
-        },
-    ];
+            buffer_size: BufferSize::Fixed(f),
+        })
+        .collect();
+    attempts.push(StreamConfig {
+        channels: 2,
+        sample_rate: fallback.sample_rate,
+        buffer_size: BufferSize::Default,
+    });
 
     let mut last_err = String::new();
     for cfg in attempts {
         match build_stream(&device, engine.clone(), cfg) {
-            Ok(stream) => {
+            Ok((stream, actual_frames)) => {
                 stream
                     .play()
                     .map_err(|e| format!("could not start stream: {e}"))?;
+                // The host (PipeWire/ALSA) may negotiate a different period
+                // than the one requested; the first callback reveals the true
+                // size. Wait briefly for it, then report the real latency.
+                let mut buffer_frames = 0u32;
+                for _ in 0..20 {
+                    buffer_frames = actual_frames.load(Ordering::Relaxed);
+                    if buffer_frames != 0 {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                if buffer_frames == 0 {
+                    buffer_frames = match cfg.buffer_size {
+                        BufferSize::Fixed(n) => n,
+                        BufferSize::Default => fallback.sample_rate / 4,
+                    };
+                }
                 return Ok(AudioOut {
                     stream,
                     device_name,
                     sample_rate: cfg.sample_rate,
                     channels: cfg.channels,
+                    buffer_frames,
                 });
             }
             Err(e) => last_err = e,
@@ -92,11 +131,15 @@ pub fn start(engine: Arc<Mutex<Engine>>) -> Result<AudioOut, String> {
 }
 
 /// Construct (but not start) one output stream for the given config.
+///
+/// Returns the stream plus an atomic that the render callback fills with the
+/// period size (in frames) the host actually hands it — which may differ from
+/// the requested config after PipeWire/ALSA negotiation.
 fn build_stream(
     device: &Device,
     engine: Arc<Mutex<Engine>>,
     cfg: StreamConfig,
-) -> Result<Stream, String> {
+) -> Result<(Stream, Arc<AtomicU32>), String> {
     let channels = cfg.channels as usize;
     let sample_rate = cfg.sample_rate;
     // Scratch buffer owned by the callback (one per stream).
@@ -105,6 +148,9 @@ fn build_stream(
     let xruns = Arc::new(AtomicU64::new(0));
     let xruns_log = xruns.clone();
     let started = Instant::now();
+    // Actual period size, reported by the first callback invocation.
+    let actual_frames = Arc::new(AtomicU32::new(0));
+    let actual_frames_cb = actual_frames.clone();
 
     device
         .build_output_stream::<f32, _, _>(
@@ -114,6 +160,7 @@ fn build_stream(
                 if frames == 0 {
                     return;
                 }
+                actual_frames_cb.store(frames as u32, Ordering::Relaxed);
                 // Never block the audio thread: if a control thread (HTTP
                 // handler, MIDI) momentarily holds the engine, emit silence
                 // for this period instead of stalling the stream, which is
@@ -172,6 +219,7 @@ fn build_stream(
             Some(CONSTRUCT_TIMEOUT),
         )
         .map_err(|e| format!("could not open stream: {e}"))
+        .map(|stream| (stream, actual_frames))
 }
 
 #[cfg(test)]
@@ -184,6 +232,6 @@ mod tests {
         // In a headless test environment there may be no output device; the
         // function must return Err cleanly rather than panic either way.
         let engine = Arc::new(Mutex::new(Engine::new(Patch::default())));
-        let _ = start(engine); // result depends on the machine; no panic is the test
+        let _ = start(engine, 0); // result depends on the machine; no panic is the test
     }
 }

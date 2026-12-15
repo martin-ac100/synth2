@@ -9,6 +9,8 @@
 //!   synth2-server --preset N          start patch (preset index 0..=6)
 //!   synth2-server --patch FILE.json   start patch from a JSON file
 //!   synth2-server --host 127.0.0.1 --port 7777   (defaults as shown)
+//!   synth2-server --buffer N          output buffer in frames (default 512;
+//!                                     lower = less latency, 0 = auto)
 //!
 //! Offline CLI modes:
 //!   synth2-server --render OUT.wav  [--seconds N] [--preset N] [--patch FILE.json]
@@ -200,8 +202,11 @@ fn live(args: &[String]) {
     let port = flag(args, "--port")
         .and_then(|v| v.parse::<u16>().ok())
         .unwrap_or(DEFAULT_PORT);
+    let buffer = flag(args, "--buffer")
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(0); // 0 = default (BUFFER_FRAMES)
 
-    let (running, _failed) = start(patch);
+    let (running, _failed) = start(patch, buffer);
 
     let state = running.state.clone();
     let router = build_router(state);

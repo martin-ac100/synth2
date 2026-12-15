@@ -477,13 +477,20 @@ pub struct RunningServer {
 
 pub fn start(
     patch: Patch,
+    buffer_frames: u32,
 ) -> (RunningServer, Vec<String>) {
     let engine = Arc::new(Mutex::new(Engine::new(patch)));
     let midi_status = Arc::new(Mutex::new(MidiStatus::default()));
 
-    let audio = match crate::audio::start(engine.clone()) {
+    let audio = match crate::audio::start(engine.clone(), buffer_frames) {
         Ok(a) => {
-            println!("synth2-server: audio: {} @ {} Hz", a.device_name, a.sample_rate);
+            println!(
+                "synth2-server: audio: {} @ {} Hz, buffer {} frames ({:.1} ms latency)",
+                a.device_name,
+                a.sample_rate,
+                a.buffer_frames,
+                a.latency_ms()
+            );
             Some(a)
         }
         Err(e) => {

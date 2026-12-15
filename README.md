@@ -14,7 +14,7 @@ to ringing notes.
 - Browser GUI (embedded HTML/CSS/JS) with a piano keyboard, knobs and transport controls
 - Terminal UI (ratatui) with full keyboard/mouse control
 - MIDI input over midir (hardware ports plus an optional virtual `synth2` port on Unix), including note on/off, pitch bend, all-notes-off and program change → preset
-- Audio output via cpal / ALSA (PipeWire through pipewire-alsa), 44.1 kHz stereo with a 2048-frame buffer; the render callback runs at real-time priority (cpal `realtime` feature) so playback stays glitch-free under desktop load
+- Audio output via cpal / ALSA (PipeWire through pipewire-alsa), 44.1 kHz stereo with a 512-frame buffer (~11.6 ms output latency, tunable with `--buffer N`; 256 frames ≈ 5.8 ms verified glitch-free); the render callback runs at real-time priority (cpal `realtime` feature) so playback stays glitch-free under desktop load
 - Offline render modes: full chord-progression WAV render, single-note WAV render, preset export to JSON
 
 ## Architecture
@@ -62,8 +62,11 @@ cargo run --bin synth2-server -- --preset 0
 
 starts the backend (engine + MIDI + audio + HTTP API + GUI). The server prints
 the GUI URL; open http://127.0.0.1:7777/ in a browser. `--host` and `--port`
-(defaults `127.0.0.1:7777`) can be changed, and the starting patch can come
-from `--patch FILE.json` instead of `--preset N` (index 0..=6).
+(defaults `127.0.0.1:7777`) can be changed, the starting patch can come
+from `--patch FILE.json` instead of `--preset N` (index 0..=6), and
+`--buffer N` sets the output buffer in frames (default 512 ≈ 11.6 ms
+latency; lower is more responsive but needs more render headroom — the
+server falls back to larger periods automatically if the device rejects one).
 
 ### TUI
 
