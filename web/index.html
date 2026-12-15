@@ -4,102 +4,133 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark">
-<title>SYNTH2 · DX7-style FM Synthesizer</title>
+<title>SYNTH2 · DX7 Studio</title>
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-<!-- ====================================================== shell ======== -->
-<div class="shell">
-  <div class="shell-screws" aria-hidden="true"></div>
+<div class="chassis">
+  <!-- ══════════════════════ top transport & bank bar ══════════════════════ -->
+  <header class="topbar">
+    <div class="brand" title="SYNTH2 — DX7-style FM synthesis">◆<span>SYNTH2</span></div>
 
-  <header class="brand">
-    <div class="brand-mark">◆</div>
-    <div class="brand-name">
-      <strong>SYNTH2</strong>
-      <span>DX7‑style FM synthesis</span>
+    <input id="patch-title" class="patch-title" type="text" spellcheck="false"
+           autocomplete="off" aria-label="Patch name" title="Rename patch — Enter to apply">
+
+    <div class="group-pills" id="group-bar" role="tablist" aria-label="Instrument group"></div>
+
+    <div class="bank-nav">
+      <button id="preset-prev" title="Previous instrument (,)" aria-label="Previous instrument">◀</button>
+      <select id="preset-select" aria-label="Jump to instrument" title="Jump to instrument"></select>
+      <button id="preset-next" title="Next instrument (.)" aria-label="Next instrument">▶</button>
     </div>
-    <div class="brand-ports" id="ports">ports 0</div>
+
+    <div class="patch-actions">
+      <button id="save" title="Save patch to patches/">SAVE</button>
+      <button id="load" title="Load a saved patch">LOAD</button>
+      <button id="audition" class="accent-green" title="Audition note (Enter)">AUDITION</button>
+      <button id="panic" class="accent-red" title="All notes off (!)">PANIC</button>
+    </div>
+
+    <div class="master-vol">
+      <label for="volume">VOL</label>
+      <input type="range" id="volume" min="0" max="99" step="1">
+      <span id="volume-val" class="mono">75</span>
+    </div>
+
+    <div class="telemetry">
+      <span class="pill" id="pill-voices" title="Active voices">0 voices</span>
+      <span class="pill led" id="pill-event" title="Last MIDI event">○ ready</span>
+      <span class="pill" id="pill-device" title="Audio device">no audio</span>
+    </div>
   </header>
 
-  <main class="panel">
-    <!-- ===================================================== LCD + display -->
-    <section class="lcd-section">
-      <div class="lcd" id="lcd">
-        <div class="lcd-top">
-          <span id="lcd-patch">E.PIANO 1</span>
-          <span id="lcd-preset">PRESET 1</span>
+  <!-- ══════════════════════ workspace ══════════════════════ -->
+  <main class="workspace">
+    <!-- ───────────── left column: algorithm + LFO ───────────── -->
+    <section class="col-left">
+      <div class="panel alg-panel">
+        <div class="panel-head">
+          <span class="panel-title">ALGORITHM</span>
+          <span class="alg-stepper">
+            <button id="alg-prev" title="Algorithm − 1 ([)" aria-label="Previous algorithm">◀</button>
+            <span id="alg-label" class="mono">01/32</span>
+            <button id="alg-next" title="Algorithm + 1 (])" aria-label="Next algorithm">▶</button>
+          </span>
+          <label class="fb-control" title="Feedback amount">
+            FB<input type="range" id="feedback" min="0" max="7" step="1"><span id="feedback-val" class="mono">3</span>
+          </label>
         </div>
-        <div class="lcd-mid">
-          <span id="lcd-algo">ALG 17</span>
-          <span id="lcd-fb">FB 3</span>
-          <span id="lcd-vol">VOL 75</span>
-        </div>
-        <div class="lcd-bottom">
-          <span id="lcd-event">ready</span>
-          <span id="lcd-voices">0 voices</span>
-        </div>
-        <canvas id="lcd-envelope" width="300" height="56" aria-label="Envelope graph"></canvas>
+        <svg id="alg-svg" viewBox="0 0 340 250" aria-label="Algorithm routing diagram"></svg>
+      </div>
+
+      <div class="panel lfo-panel">
+        <div class="panel-head"><span class="panel-title">VOICE / LFO</span></div>
+        <div class="lfo-waves" id="lfo-waves" role="group" aria-label="LFO waveform"></div>
+        <div class="lfo-sliders" id="lfo-sliders"></div>
       </div>
     </section>
 
-    <!-- ==================================================== operators ==== -->
-    <section class="ops-section" aria-label="Operators">
-      <h3 class="section-title">Operators</h3>
-      <ol class="ops-list" id="ops-list">
-        <!-- 6 operator rows, populated by app.js -->
-      </ol>
-    </section>
+    <!-- ───────────── right column: operators, envelope, inspector ───────────── -->
+    <section class="col-right">
+      <div class="op-strip" id="op-strip" aria-label="Operators"></div>
 
-    <!-- ===================================================== editor ====== -->
-    <section class="editor-section" aria-label="Editor">
-      <h3 class="section-title">Edit</h3>
-      <div id="editor-body" class="editor-body">
-        <div class="edit-field" id="editor-field">
-          <div class="edit-field-name" id="editor-field-name">Freq Coarse</div>
-          <div class="edit-field-value" id="editor-field-value">1</div>
-          <div class="edit-field-bar"><span id="editor-bar"></span></div>
-          <div class="edit-field-hint" id="editor-field-hint">←/→ or scroll to adjust</div>
+      <div class="panel env-panel">
+        <div class="panel-head">
+          <span class="panel-title">ENVELOPE · <span id="env-op-label">OP1</span></span>
+          <span class="env-hint">drag points 1–4 · horizontal = rate · vertical = level</span>
         </div>
-        <div class="edit-knob" id="edit-knob" title="drag or wheel to adjust">
-          <div class="knob-ring"></div>
-          <div class="knob-indicator" id="knob-indicator"></div>
-        </div>
-        <div class="edit-controls">
-          <button id="prev-op" title="Previous operator (Tab)">←</button>
-          <button id="next-op" title="Next operator (Tab)">→</button>
-          <button id="prev-field" title="Previous field">↑</button>
-          <button id="next-field" title="Next field">↓</button>
-        </div>
+        <svg id="env-svg" viewBox="0 0 640 180" aria-label="Interactive envelope graph"></svg>
       </div>
-      <div class="edit-presets">
-        <button id="algo-prev" title="Algorithm − 1">ALG ◄</button>
-        <button id="algo-next2" title="Algorithm + 1">►</button>
-        <button id="vol-down" title="Volume −5">VOL −</button>
-        <button id="vol-up" title="Volume +5">VOL +</button>
+
+      <div class="panel insp-panel">
+        <div class="insp-tabs" role="tablist">
+          <button id="tab-op" class="active" role="tab">SELECTED OPERATOR</button>
+          <button id="tab-matrix" role="tab">ALL 6 OPERATORS</button>
+        </div>
+        <div id="insp-op" class="insp-grid"></div>
+        <div id="insp-matrix" class="insp-matrix" hidden></div>
       </div>
-    </section>
-
-    <!-- ==================================================== transport ==== -->
-    <section class="transport-section" aria-label="Transport">
-      <div class="group-bar" id="group-bar" role="tablist" aria-label="Instrument group"></div>
-      <select id="preset-select" class="preset-select" aria-label="Jump to instrument" title="Jump to instrument"></select>
-      <button id="preset-prev" title="Previous preset in group">◀ PRESET</button>
-      <button id="preset-next" title="Next preset in group">PRESET ▶</button>
-      <button id="audition" class="audition-btn" title="Audition note">AUDITION</button>
-      <button id="all-notes-off" title="Release all notes">ALL NOTES OFF</button>
-      <button id="save" title="Save patch">SAVE</button>
-      <button id="load" title="Load patch from disk">LOAD</button>
-    </section>
-
-    <!-- ==================================================== keyboard ===== -->
-    <section class="keyboard-section" aria-label="Keyboard">
-      <div id="keyboard" class="keyboard" role="group" aria-label="Piano keys"></div>
-      <div class="keyboard-hint" id="keyboard-hint">Play with mouse, touch, or computer keyboard (A–K = 2 octaves, Shift for 2nd octave) · [ ] group · , . preset</div>
     </section>
   </main>
+
+  <!-- ══════════════════════ bottom performance dock ══════════════════════ -->
+  <footer class="dock">
+    <div class="wheel-box">
+      <span class="wheel-label">BEND</span>
+      <div class="wheel" id="bend-wheel" title="Pitch bend — spring returns to 0">
+        <div class="wheel-track"></div>
+        <div class="wheel-thumb" id="bend-thumb"></div>
+      </div>
+      <span class="wheel-val mono" id="bend-val">0.0</span>
+    </div>
+
+    <div class="wheel-box">
+      <span class="wheel-label">MOD</span>
+      <div class="wheel" id="mod-wheel" title="Mod wheel (CC 1)">
+        <div class="wheel-track"></div>
+        <div class="wheel-thumb" id="mod-thumb"></div>
+      </div>
+      <span class="wheel-val mono" id="mod-val">0</span>
+    </div>
+
+    <button id="sustain" class="sustain-btn" title="Sustain pedal — Space">SUSTAIN</button>
+
+    <div class="kbd-box">
+      <button id="oct-down" title="Octave down" aria-label="Octave down">Oct −</button>
+      <div id="keyboard" class="keyboard" role="group" aria-label="Piano keys (C3–B4)"></div>
+      <button id="oct-up" title="Octave up" aria-label="Octave up">Oct +</button>
+    </div>
+  </footer>
 </div>
 
-<!-- confirm modal -->
+<!-- saved-patch popover (LOAD) -->
+<div id="load-popover" class="popover" hidden>
+  <div class="popover-title">LOAD PATCH</div>
+  <div id="load-list" class="popover-list"></div>
+  <div class="popover-hint">click to load · Esc to close</div>
+</div>
+
+<!-- save-patch modal -->
 <div id="modal-backdrop" hidden>
   <div id="modal" role="dialog" aria-modal="true">
     <div class="modal-title" id="modal-title">SAVE PATCH</div>
