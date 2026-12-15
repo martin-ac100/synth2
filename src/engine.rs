@@ -500,6 +500,12 @@ impl Engine {
         self.voices.iter().any(|v| v.active && v.key_held)
     }
 
+    /// Number of voices with their key still held (not yet released).
+    /// A nonzero count with no GUI/MIDI input means note-offs were lost.
+    pub fn held_voices(&self) -> usize {
+        self.voices.iter().filter(|v| v.active && v.key_held).count()
+    }
+
     /// Render `frames` stereo samples into `out` (length `frames * 2`).
     /// Mono is upmixed to both channels.
     pub fn render(&mut self, out: &mut [f32], sample_rate: f32) {

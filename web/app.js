@@ -340,6 +340,26 @@ async function noteOff(note) {
   try { await api("/api/note", { note, on: false }); } catch (_) {}
 }
 
+/* ── stuck-note safety net ──────────────────────────────────────────────
+ * pointerup/keyup can be lost when the window loses focus or the tab is
+ * hidden mid-note (alt-tab, window switch, notification click). The engine
+ * would hold those voices forever (POLY PAD sustains while a key is held),
+ * so release every key the GUI currently has down whenever focus is lost. */
+function releaseHeldKeys() {
+  if (state.pressedKeys.size === 0) return;
+  const notes = Array.from(state.pressedKeys);
+  state.pressedKeys.clear();
+  for (const n of notes) {
+    const el = document.querySelector(`#keyboard .key[data-note="${n}"]`);
+    if (el) el.classList.remove("active");
+    api("/api/note", { note: n, on: false }).catch(() => {});
+  }
+}
+window.addEventListener("blur", releaseHeldKeys);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) releaseHeldKeys();
+});
+
 /* ── computer keyboard ───────────────────────────────────────────────── */
 /* a=C4  w=C#4  s=D4  e=D#4  d=E4  f=F4  t=F#4  g=G4  y=G#4  h=A4  u=A#4  j=B4  k=C5
  * Shift+a..k → the 2nd octave (C5..C6) … k-shift = D5 */

@@ -124,6 +124,7 @@ async fn api_state(State(state): State<Arc<AppState>>) -> impl IntoResponse {
 async fn api_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let eng = state.engine.lock().unwrap();
     let voices = eng.active_voices();
+    let held = eng.held_voices();
     let patch = eng.current_patch();
     let sustain = eng.sustain_down();
     drop(eng);
@@ -131,6 +132,7 @@ async fn api_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let preset_index = state.preset_index.lock().unwrap().unwrap_or(usize::MAX);
     Json(json!({
         "voices": voices,
+        "held": held,
         "events": midi.events,
         "last_event": midi.last,
         "events_active": midi.last_at,
