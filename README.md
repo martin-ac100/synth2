@@ -9,7 +9,7 @@ to ringing notes.
 
 ## Features
 
-- DX7-style FM synthesis: 32 algorithms, 6 operators, envelope + LFO, 7 built-in presets
+- DX7-style FM synthesis: 32 algorithms, 6 operators, envelope + LFO, 128-instrument factory bank (`instruments/`)
 - Live editing of operators, LFO, algorithm, feedback and volume via keyboard, mouse or browser
 - Browser GUI (embedded HTML/CSS/JS) with a piano keyboard, knobs and transport controls
 - Terminal UI (ratatui) with full keyboard/mouse control
@@ -63,7 +63,7 @@ cargo run --bin synth2-server -- --preset 0
 starts the backend (engine + MIDI + audio + HTTP API + GUI). The server prints
 the GUI URL; open http://127.0.0.1:7777/ in a browser. `--host` and `--port`
 (defaults `127.0.0.1:7777`) can be changed, the starting patch can come
-from `--patch FILE.json` instead of `--preset N` (index 0..=6), and
+from `--patch FILE.json` instead of `--preset N` (index 0..=127), and
 `--buffer N` sets the output buffer in frames (default 512 ≈ 11.6 ms
 latency; lower is more responsive but needs more render headroom — the
 server falls back to larger periods automatically if the device rejects one).
