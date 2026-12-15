@@ -16,8 +16,8 @@ use midir::ext::VirtualInput;
 use crate::dx7::patch::PRESETS;
 use crate::engine::Engine;
 
-/// Pitch bend range in semitones for full 14-bit deflection.
-pub const BEND_RANGE_SEMITONES: f32 = 12.0;
+/// Pitch bend range in semitones for full 14-bit deflection (GM standard).
+pub const BEND_RANGE_SEMITONES: f32 = 2.0;
 
 /// A decoded MIDI musical event.
 #[derive(Clone, Debug, PartialEq)]
@@ -30,6 +30,8 @@ pub enum MidiEvent {
     Bend { semitones: f32 },
     /// All notes off (CC 123), OMN on (CC 124) or controller reset (CC 121).
     AllNotesOff,
+    /// Sustain pedal (CC 64): `true` = pedal down.
+    Sustain(bool),
     /// Program change 0..=127 (loads a preset when in range).
     ProgramChange { program: u8 },
 }
@@ -41,6 +43,7 @@ pub fn apply_event(engine: &mut Engine, ev: MidiEvent) {
         MidiEvent::NoteOff { note } => engine.note_off(note),
         MidiEvent::Bend { semitones } => engine.set_bend(semitones),
         MidiEvent::AllNotesOff => engine.all_notes_off(),
+        MidiEvent::Sustain(down) => engine.set_sustain(down),
         MidiEvent::ProgramChange { program } => {
             if let Some(preset) = PRESETS.get(program as usize) {
                 engine.set_patch(preset.clone());
@@ -162,6 +165,7 @@ fn decode(status: u8, data: &[u8]) -> Option<MidiEvent> {
         0xB0 => {
             let controller = data[0];
             match controller {
+                64 => Some(MidiEvent::Sustain(data[1] >= 64)),
                 121 | 123 | 124 => Some(MidiEvent::AllNotesOff),
                 _ => None,
             }
@@ -216,6 +220,9 @@ impl MidiHandler {
                     MidiEvent::NoteOff { note } => format!("note off {}", note_name(*note)),
                     MidiEvent::Bend { semitones } => format!("bend {semitones:+.1} st"),
                     MidiEvent::AllNotesOff => "all notes off".into(),
+                    MidiEvent::Sustain(down) => {
+                        format!("sustain {}", if *down { "on" } else { "off" })
+                    }
                     MidiEvent::ProgramChange { program } => format!("program {}", program + 1),
                 };
                 st.last_at = SystemTime::now()

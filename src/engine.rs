@@ -50,6 +50,11 @@ pub struct Voice {
     pub algorithm: Algorithm,
     /// Feedback buffer: [source output sample t-2, source output sample t-1].
     pub fb_buf: [f32; 2],
+    /// Previous per-block AMD factor (interpolated per sample in the loop).
+    pub prev_amp_mod: [f32; 6],
+    /// True while the sustain pedal holds this voice (key released, envelope
+    /// parked in the sustain stage until the pedal lifts).
+    pub sustained: bool,
     pub carrier_count: usize,
     /// When true the voice is active (may still be in release).
     pub active: bool,
@@ -76,6 +81,8 @@ impl Voice {
             bend: 0.0,
             algorithm: ALGORITHMS[0],
             fb_buf: [0.0, 0.0],
+            prev_amp_mod: [1.0; 6],
+            sustained: false,
             carrier_count: 2,
             active: false,
             key_held: false,
@@ -134,11 +141,15 @@ impl Voice {
     /// phases and oscillator state, recompute targets and the algorithm.
     pub fn update_patch(&mut self) {
         let patch = self.patch.clone();
+        let prev_fb = (self.algorithm.fb_src, self.algorithm.fb_dst);
         self.algorithm = ALGORITHMS[(patch.algorithm as usize).min(31)];
         self.carrier_count = self.algorithm.carrier_count();
-        // The feedback edge (and hence the buffer's meaning) may change with
-        // the algorithm: reset it.
-        self.fb_buf = [0.0, 0.0];
+        // The feedback edge (and hence the buffer's meaning) only changes
+        // with the algorithm: reset it then, so live edits of other
+        // parameters do not click ringing notes.
+        if prev_fb != (self.algorithm.fb_src, self.algorithm.fb_dst) {
+            self.fb_buf = [0.0, 0.0];
+        }
         for (i, op) in patch.operators.iter().enumerate() {
             let outlevel = compute_outlevel(99, self.velocity, op.velocity);
             self.envs[i].update(
@@ -200,18 +211,30 @@ impl Voice {
         let lfo_val = self.lfo.process(n as f32 * dt, patch.lfo_speed, patch.lfo_delay, patch.lfo_wave);
         let pmd_cents = lfo_pmd_to_cents(patch.lfo_pmd) * lfo_val;
 
-        // Per-operator AMD factor (LFO amplitude modulation, documented
-        // linearized approximation — see operator.rs).
-        let mut amp_mod = [1.0f32; 6];
+        // Per-operator AMD targets (LFO amplitude modulation, documented
+        // linearized approximation — see operator.rs). Stepping the factor
+        // once per 64-sample block produces zipper noise at fast LFO speeds,
+        // so interpolate it per sample below.
+        let mut amp_mod = [0.0f32; 6];
+        let mut damp_mod = [0.0f32; 6];
         for (i, op) in patch.operators.iter().enumerate() {
-            if op.ams > 0 {
-                amp_mod[i] = 1.0
+            let target = if op.ams > 0 {
+                1.0
                     + (patch.lfo_amd.min(99) as f32 / 99.0)
                         * (op.ams.min(3) as f32 / 3.0)
                         * lfo_val
-                        * 0.5;
-            }
+                        * 0.5
+            } else {
+                1.0
+            };
+            amp_mod[i] = self.prev_amp_mod[i];
+            damp_mod[i] = (target - self.prev_amp_mod[i]) / n as f32;
+            self.prev_amp_mod[i] = target;
         }
+        // Per-voice normalization: a multi-carrier algorithm sums up to
+        // carrier_count unity-magnitude carriers; a flat /2 hard-clipped
+        // 6-carrier algorithms, so scale by 1/sqrt(carriers) with headroom.
+        let norm = 0.35 / (self.carrier_count.max(1) as f32).sqrt();
 
         // Bend + LFO pitch modulation are constant within a block, so the
         // whole per-sample frequency chain collapses into a precomputed
@@ -224,9 +247,10 @@ impl Voice {
         }
 
         for s in 0..n {
-            // Gain interpolation: gain advances once per sample.
+            // Gain + AMD interpolation: both advance once per sample.
             for i in 0..6 {
                 op_gains[i] += dgains[i];
+                amp_mod[i] += damp_mod[i];
             }
 
             let mut carrier_sum = 0.0f32;
@@ -284,7 +308,7 @@ impl Voice {
                 }
             }
 
-            out[s] = carrier_sum / 2.0;
+            out[s] = carrier_sum * norm;
         }
 
         self.fb_buf = fb_buf;
@@ -303,6 +327,25 @@ pub struct Engine {
     sample_rate: f32,
     /// Per-block scratch owned by the engine (no allocation per callback).
     scratch: Vec<f32>,
+    /// DC blocker state per channel: [x_prev, y_prev].
+    dc: [[f32; 2]; 2],
+    /// Sustain pedal (MIDI CC 64) currently down.
+    sustain: bool,
+}
+
+/// Stereo voice-spread offset (±15%), applied alternately per voice slot so
+/// polyphonic pads do not collapse to a mono image.
+const PAN_SPREAD: f32 = 0.15;
+/// DC blocker pole (~10 Hz corner at 44.1 kHz).
+const DC_POLE: f32 = 0.99858;
+
+/// 1-pole DC blocker over a `[x_prev, y_prev]` state pair:
+/// `y = x - x_prev + DC_POLE * y_prev`.
+fn dc_block(state: &mut [f32; 2], x: f32) -> f32 {
+    let y = x - state[0] + DC_POLE * state[1];
+    state[0] = x;
+    state[1] = y;
+    y
 }
 
 impl Engine {
@@ -316,6 +359,8 @@ impl Engine {
             shared_patch: shared,
             sample_rate: 44100.0,
             scratch: Vec::new(),
+            dc: [[0.0; 2]; 2],
+            sustain: false,
         }
     }
 
@@ -349,18 +394,29 @@ impl Engine {
     pub fn note_on(&mut self, note: u8, velocity: u8) {
         let patch = self.shared_patch.lock().unwrap().clone();
         // Prefer a free voice.
+        // Prefer a free voice; then retrigger a releasing voice on the same
+        // note (restrike); then steal the oldest releasing voice; only
+        // finally steal the oldest voice overall.
         let idx = match self.voices.iter().position(|v| !v.active) {
             Some(i) => i,
-            None => {
-                // Steal the oldest active voice.
-                let mut oldest = 0;
-                for (i, v) in self.voices.iter().enumerate() {
-                    if v.started_at < self.voices[oldest].started_at {
-                        oldest = i;
-                    }
-                }
-                oldest
-            }
+            None => self
+                .voices
+                .iter()
+                .position(|v| v.active && !v.key_held && v.note == note)
+                .unwrap_or_else(|| {
+                    self.voices
+                        .iter()
+                        .position(|v| v.active && !v.key_held)
+                        .unwrap_or_else(|| {
+                            let mut oldest = 0;
+                            for (i, v) in self.voices.iter().enumerate() {
+                                if v.started_at < self.voices[oldest].started_at {
+                                    oldest = i;
+                                }
+                            }
+                            oldest
+                        })
+                }),
         };
         self.tick += 1;
         let bend = self.current_bend();
@@ -371,6 +427,7 @@ impl Engine {
         v.set_patch(patch, self.tick, self.sample_rate);
         // Reset the LFO for the new note (DX7: LFO phase resets on key-on).
         v.lfo = LfoState::new();
+        v.sustained = false;
     }
 
     /// Current pitch bend (kept on voices; new voices inherit it).
@@ -382,7 +439,28 @@ impl Engine {
     pub fn note_off(&mut self, note: u8) {
         for v in self.voices.iter_mut() {
             if v.active && v.note == note && v.key_held {
-                v.note_off();
+                if self.sustain {
+                    // Sustain pedal down: keep the voice ringing in its
+                    // sustain stage until the pedal lifts.
+                    v.key_held = false;
+                    v.sustained = true;
+                } else {
+                    v.note_off();
+                }
+            }
+        }
+    }
+
+    /// Sustain pedal (MIDI CC 64). While down, note-offs are deferred and
+    /// voices hold their sustain stage; lifting releases every held voice.
+    pub fn set_sustain(&mut self, down: bool) {
+        self.sustain = down;
+        if !down {
+            for v in self.voices.iter_mut() {
+                if v.active && v.sustained && !v.key_held {
+                    v.sustained = false;
+                    v.note_off();
+                }
             }
         }
     }
@@ -397,7 +475,8 @@ impl Engine {
     /// All-sounds-off (MIDI CC 123) and panic (CC 124): release everything.
     pub fn all_notes_off(&mut self) {
         for v in self.voices.iter_mut() {
-            if v.active && v.key_held {
+            if v.active && (v.key_held || v.sustained) {
+                v.sustained = false;
                 v.note_off();
             }
         }
@@ -422,11 +501,12 @@ impl Engine {
             return;
         }
         // Master volume from the shared patch (one lock per render block).
-        // Linear taper: volume 0 = full, 99 = silent.
+        // Standard taper: volume 0 = silent, 99 = full; squared for an
+        // audio-friendly (perceptual) law.
         let vol = {
             let p = self.shared_patch.lock().unwrap();
-            let v = p.volume.min(99) as f32;
-            (99.0 - v) / 99.0
+            let v = p.volume.min(99) as f32 / 99.0;
+            v * v
         };
         for s in out.iter_mut() {
             *s = 0.0;
@@ -437,28 +517,32 @@ impl Engine {
         while pos < frames {
             let n = (frames - pos).min(BLOCK_SAMPLES);
             scratch.fill(0.0);
-            let mut any_active = false;
             for vi in 0..self.voices.len() {
                 let v = &mut self.voices[vi];
                 if !v.active {
                     continue;
                 }
                 v.render_block(&mut scratch[..n], &self.wave_tables, sample_rate);
-                any_active = true;
                 if !v.carrier_active() {
                     v.active = false;
                 }
+                // Subtle stereo spread: alternate voices slightly left/right
+                // so polyphonic pads keep a width instead of mono collapse.
+                let pan = if vi % 2 == 0 { PAN_SPREAD } else { -PAN_SPREAD };
                 for i in 0..n {
-                    out[(pos + i) * 2] += scratch[i];
-                    out[(pos + i) * 2 + 1] += scratch[i];
+                    out[(pos + i) * 2] += scratch[i] * (1.0 - pan);
+                    out[(pos + i) * 2 + 1] += scratch[i] * (1.0 + pan);
                 }
             }
-            if any_active {
-                for i in 0..n {
-                    let m = out[(pos + i) * 2] * vol;
-                    out[(pos + i) * 2] = m;
-                    out[(pos + i) * 2 + 1] = m;
-                }
+            // Master volume, soft saturator and per-channel DC blocker:
+            // polyphonic sums can exceed ±1 (tanh compresses gracefully
+            // instead of hard-clipping) and high-feedback self-modulation
+            // drifts the output off zero otherwise.
+            for i in 0..n {
+                let l = (out[(pos + i) * 2] * vol).tanh();
+                let r = (out[(pos + i) * 2 + 1] * vol).tanh();
+                out[(pos + i) * 2] = dc_block(&mut self.dc[0], l);
+                out[(pos + i) * 2 + 1] = dc_block(&mut self.dc[1], r);
             }
             pos += n;
         }
@@ -518,7 +602,7 @@ mod tests {
         // wrapping the oscillator phase would outrun f32 precision (~2^18 rad)
         // and the late tail would degrade into quantization noise.
         let mut p = audible_patch();
-        p.volume = 10;
+        p.volume = 99;
         let mut e = Engine::new(p);
         e.note_on(60, 127);
         let rate = 4000.0;
@@ -527,7 +611,8 @@ mod tests {
         e.render(&mut buf, rate);
         let last = &buf[buf.len() - 8000..];
         let peak = last.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
-        // dexed's logarithmic taper: the sustained L3 target renders ~0.03.
+        // Volume 99 = full under the squared taper; the sustained L3 target
+        // still renders a clearly audible tail.
         assert!(peak.is_finite() && peak > 0.005, "late tail degraded: peak {peak}");
         assert!(peak <= 1.5, "output out of range: {peak}");
     }

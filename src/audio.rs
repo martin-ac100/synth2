@@ -133,11 +133,14 @@ fn build_stream(
                     scratch.resize(frames * 2, 0.0);
                 }
                 eng.render(&mut scratch[..frames * 2], sample_rate as f32);
-                // Mono average -> all output channels.
+                // Pass the engine's stereo pair through; collapse to mono
+                // only on mono output devices.
                 for f in 0..frames {
-                    let m = 0.5 * (scratch[f * 2] + scratch[f * 2 + 1]);
-                    for c in 0..channels {
-                        data[f * channels + c] = m;
+                    if channels >= 2 {
+                        data[f * channels] = scratch[f * 2];
+                        data[f * channels + 1] = scratch[f * 2 + 1];
+                    } else {
+                        data[f * channels] = 0.5 * (scratch[f * 2] + scratch[f * 2 + 1]);
                     }
                 }
             },

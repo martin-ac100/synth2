@@ -256,6 +256,17 @@ impl InnerRect for Rect {
 
 // ---------------------------------------------------------------- app ---
 
+/// First field index shown when `count` fields are rendered into a panel of
+/// `panel_height` rows (inside the border) with the selection at `sel`.
+/// Sliding-window offset so the selected row is always visible.
+pub fn edit_scroll_first(panel_height: u16, sel: usize, count: usize) -> usize {
+    let visible = panel_height.saturating_sub(2) as usize; // borders
+    if count <= visible || visible == 0 {
+        return 0;
+    }
+    sel.saturating_sub(visible - 1).min(count - visible)
+}
+
 /// A modal text prompt (save/load).
 pub enum Prompt {
     /// Confirm saving the current patch under this file name.
@@ -495,10 +506,17 @@ impl App {
     fn mouse_select(&mut self, pos: (i16, i16), layout: &UiLayout) {
         let p = ratatui::layout::Position::new(pos.0 as u16, pos.1 as u16);
         if layout.edit.contains(p) {
-            for (i, row) in layout.edit_rows.iter().enumerate() {
-                if row.contains(p) {
+            let count = if self.lfo_mode { LFO_FIELDS.len() } else { OP_FIELDS.len() };
+            let sel = if self.lfo_mode { self.sel_lfo } else { self.sel_field };
+            let first = edit_scroll_first(layout.edit.height, sel, count);
+            let inner_y = layout.edit.y + 1;
+            let inner_h = layout.edit.height.saturating_sub(2) as usize;
+            let last = (first + inner_h).min(count);
+            for i in first..last {
+                let y = inner_y + (i - first) as u16;
+                if p.y == y && p.x >= layout.edit.x && p.x < layout.edit.x + layout.edit.width {
                     if self.lfo_mode {
-                        self.sel_lfo = i.min(LFO_FIELDS.len() - 1);
+                        self.sel_lfo = i;
                     } else {
                         self.sel_field = i.min(OP_FIELDS.len() - 1);
                     }
@@ -778,7 +796,7 @@ fn draw_operators(app: &App, f: &mut Frame, area: Rect, _rows: &[Rect]) {
             Span::styled(format!("{marker}OP{}", i + 1), base),
             role,
             Span::styled(
-                format!(" {:>5} ", ratio),
+                format!(" {:>5.2} ", ratio),
                 base.fg(if selected { ACCENT } else { TEXT }),
             ),
             Span::styled(format!("{spark} "), base.fg(ACCENT2)),
@@ -852,8 +870,13 @@ fn draw_editor(app: &App, f: &mut Frame, area: Rect, _rows: &[Rect]) {
         )
     };
     let fields = if app.lfo_mode { LFO_FIELDS.as_slice() } else { OP_FIELDS.as_slice() };
-    let mut lines: Vec<Line> = Vec::with_capacity(fields.len());
-    for (i, &(label, _, hi)) in fields.iter().enumerate() {
+    let sel = if app.lfo_mode { app.sel_lfo } else { app.sel_field };
+    let first = edit_scroll_first(area.height, sel, fields.len());
+    let visible = area.height.saturating_sub(2) as usize;
+    let last = (first + visible).min(fields.len());
+    let mut lines: Vec<Line> = Vec::with_capacity(last - first);
+    for i in first..last {
+        let &(label, _, hi) = &fields[i];
         let val = if app.lfo_mode {
             lfo_get(&app.patch, i)
         } else {
@@ -984,8 +1007,12 @@ fn draw_eg(app: &App, f: &mut Frame, area: Rect) {
 
 fn draw_voice_lfo(app: &App, f: &mut Frame, area: Rect, _rows: &[Rect]) {
     let patch = &app.patch;
-    let mut lines: Vec<Line> = Vec::with_capacity(5);
-    for i in 0..LFO_FIELDS.len() {
+    let sel = app.sel_lfo;
+    let first = edit_scroll_first(area.height, sel, LFO_FIELDS.len());
+    let visible = area.height.saturating_sub(2) as usize;
+    let last = (first + visible).min(LFO_FIELDS.len());
+    let mut lines: Vec<Line> = Vec::with_capacity(last - first);
+    for i in first..last {
         let (label, _, hi) = LFO_FIELDS[i];
         let val = lfo_get(patch, i);
         let selected = app.lfo_mode && app.sel_lfo == i;
@@ -1089,7 +1116,6 @@ pub fn handle_event(app: &mut App, event: CtEvent) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dx7::patch::Patch;
 
     /// App pointed at a dead port: connections are refused immediately,
     /// so mutation paths exercise the optimistic local update without
@@ -1130,6 +1156,23 @@ mod tests {
         app.handle_key(KeyCode::Tab, KeyModifiers::NONE);
         app.handle_key(KeyCode::Tab, KeyModifiers::NONE);
         assert_eq!(app.sel_lfo, 2); // wrapped 3->4->0->1->2
+    }
+
+    #[test]
+    fn edit_scroll_keeps_selection_visible() {
+        // 14-row panel: 12 visible field rows (minus borders).
+        // Everything fits -> no scroll.
+        assert_eq!(edit_scroll_first(14, 0, 14), 0);
+        assert_eq!(edit_scroll_first(20, 13, 14), 0);
+        // Selection near the end scrolls the window down so the selected
+        // row is the last visible one.
+        assert_eq!(edit_scroll_first(14, 13, 14), 2);
+        assert_eq!(edit_scroll_first(14, 5, 14), 0);
+        // Never scrolls past the last full window.
+        assert_eq!(edit_scroll_first(14, 100, 14), 2);
+        // Degenerate panel heights.
+        assert_eq!(edit_scroll_first(0, 5, 14), 0);
+        assert_eq!(edit_scroll_first(2, 5, 14), 0);
     }
 
     #[test]

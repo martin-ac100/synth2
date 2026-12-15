@@ -8,6 +8,7 @@
 //! at classic paths, and all state mutations go through JSON POSTs.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::extract::State;
@@ -41,6 +42,8 @@ pub struct AppState {
     pub patches_dir: PathBuf,
     /// Preset index of the currently loaded patch (by name), if any.
     pub preset_index: Mutex<Option<usize>>,
+    /// Audition generation counter: supersedes stale audition timers.
+    pub audition_gen: AtomicU64,
 }
 
 impl AppState {
@@ -51,6 +54,7 @@ impl AppState {
             device,
             patches_dir: PathBuf::from("patches"),
             preset_index: Mutex::new(None),
+            audition_gen: AtomicU64::new(0),
         }
     }
 
@@ -349,13 +353,17 @@ async fn api_note(
 /// POST /api/audition — play a 250ms audition note (C4, vel 100).
 async fn api_audition(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let engine = state.engine.clone();
+    // Generation counter: a later audition supersedes an earlier one, so the
+    // stale timer's note-off cannot cut the new note short.
+    let gen_id = state.audition_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    let state = state.clone();
     tokio::spawn(async move {
         {
             let mut eng = engine.lock().unwrap();
             eng.note_on(60, 100);
         }
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        {
+        if state.audition_gen.load(Ordering::SeqCst) == gen_id {
             let mut eng = engine.lock().unwrap();
             eng.note_off(60);
         }
