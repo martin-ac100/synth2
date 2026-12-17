@@ -112,7 +112,11 @@ enum PianoFam {
 /// fine offset and hot index; `fb` the feedback depth; `det` the UI 5 carrier
 /// detune (-3..+3, unison width instead of inharmonic fine offsets); `shim`
 /// the UI 5 OP1 shimmer-carrier level; `krs` speeds up high notes; `kls_rd`
-/// (with curve `kls_rc`) rolls the top register off above C4 when non-zero.
+/// (with curve `kls_rc`, hinge `kbp`) rolls the top register off above the
+/// breakpoint when non-zero — modulators only, never carriers. The UI 22
+/// color fields (`ml2`, `up3`, `up4`, `uni`) tune the warm family per voice:
+/// OP2 sustain knee, the 2x/3x carrier levels and the OP1 unison detune.
+/// `pmd` is the LFO pitch depth (dry acoustic voices run 0).
 #[derive(Clone, Copy)]
 struct PianoSpec {
     name: &'static str,
@@ -132,6 +136,19 @@ struct PianoSpec {
     krs: u8,
     kls_rd: u8,
     kls_rc: u8,
+    /// KLS hinge (patch byte; 43 = C4). Mild modulator-only roll-offs run
+    /// 45 so the tame starts a whole tone above the fundamental.
+    kbp: u8,
+    /// LFO pitch modulation depth (dry acoustic voices 0, shimmer/cinematic 2).
+    pmd: u8,
+    /// UI 22 only: OP2 level2 sustain knee (52 warm, 36 dark, 8 strike).
+    ml2: u8,
+    /// UI 22 only: OP3 (2x) carrier level1 (46 warm, 30 dark, 28 felt).
+    up3: u8,
+    /// UI 22 only: OP4 (3x) carrier level1 (40 warm, 22 dark, 20 felt).
+    up4: u8,
+    /// UI 22 only: OP1 unison detune (-2 warm, -3 room, 0 strike).
+    uni: i8,
     kvs: u8,
     vol: u8,
     /// UI 22 only: true for the bell-strike pianos (hot inharmonic strike,
@@ -147,10 +164,28 @@ fn roll_or(o: OperatorPatch, rd: u8, rc: u8) -> OperatorPatch {
     }
 }
 
+/// Same roll-off but with an explicit KLS hinge (`bp`), for the piano
+/// builder where the mild modulator-only KLS sits a whole tone above the
+/// fundamental (byte 45) instead of the shared default (byte 43).
+fn roll_kls(o: OperatorPatch, rd: u8, rc: u8, bp: u8) -> OperatorPatch {
+    if rd > 0 {
+        kls(o, bp, 0, rd, 0, rc)
+    } else {
+        o
+    }
+}
+
 fn build_piano(s: &PianoSpec) -> Patch {
     let d2 = s.dec.saturating_sub(18).max(14);
     let rel = s.dec.saturating_sub(10).max(16);
-    let roll = |o: OperatorPatch| roll_or(o, s.kls_rd, s.kls_rc);
+    let roll = |o: OperatorPatch| roll_kls(o, s.kls_rd, s.kls_rc, s.kbp);
+    // Velocity sensitivity: carriers track the key with a moderate depth and
+    // the modulators run hotter (5..7), so soft notes play warmer instead of
+    // thinner. No active carrier or primary modulator stays at velocity 0.
+    let v_top = s.kvs.clamp(3, 4);
+    let v_mid = s.kvs.saturating_sub(1).clamp(4, 5);
+    let v_fund = s.kvs.clamp(5, 6);
+    let v_mod = s.kvs.saturating_add(1).clamp(5, 7);
     match s.fam {
         PianoFam::Grand5 => Patch {
             name: s.name.into(),
@@ -160,7 +195,7 @@ fn build_piano(s: &PianoSpec) -> Patch {
             lfo_speed: 30,
             lfo_delay: 0,
             lfo_amd: 0,
-            lfo_pmd: 2,
+            lfo_pmd: s.pmd,
             lfo_wave: 4,
             volume: s.vol,
             operators: [
@@ -168,31 +203,41 @@ fn build_piano(s: &PianoSpec) -> Patch {
                 // Carriers never carry the KLS roll-off — they keep full
                 // volume so the top register stays audible. SHIMMER/BRIGHT
                 // GRAND run the shimmer hot (54..68); the rest keep a
-                // moderate top partial (38..50).
-                op(4, 0, W_SINE, [s.att.saturating_add(10).min(99), s.dec.saturating_sub(10).max(14), d2.saturating_sub(6).max(10), rel.saturating_sub(4).max(12)], [s.shim, s.shim.saturating_sub(10), 0, 0], 0),
+                // moderate top partial (38..50). The 4x partial decays
+                // fastest of the carriers (+16 on rate2, +12 on rate3).
+                OperatorPatch { rate_scaling: s.krs, ..op(4, 0, W_SINE, [s.att.saturating_add(10).min(99), s.dec.saturating_add(16).min(97), d2.saturating_add(12).min(97), rel.saturating_sub(4).max(12)], [s.shim, s.shim.saturating_sub(10), 0, 0], v_top) },
                 // OP2 shimmer modulator -> OP1: fast transient only — the
                 // shimmer flashes and dies (level2 8, rate2 68..82).
-                roll(op(5, 0, W_SINE, [s.att.saturating_add(12).min(99), s.dec.saturating_add(28).min(82), d2.saturating_sub(4).max(10), rel.saturating_sub(2).max(14)], [48, 8, 0, 0], 0)),
+                roll(op(5, 0, W_SINE, [s.att.saturating_add(12).min(99), s.dec.saturating_add(28).min(82), d2.saturating_sub(4).max(10), rel.saturating_sub(2).max(14)], [48, 8, 0, 0], v_mod)),
                 // OP3 carrier 2x: second partial, proportional knee, raised
                 // to stay audible; the per-voice detune widens the upper
-                // structure without any inharmonic fine offset.
-                OperatorPatch { detune: s.det, ..op(2, 0, W_SINE, [s.att.saturating_add(6).min(99), s.dec.saturating_sub(6).max(16), d2.saturating_sub(4).max(12), rel.saturating_sub(2).max(14)], [60, 50, 0, 0], 0) },
+                // structure without any inharmonic fine offset. Decays
+                // +8 faster than the fundamental so the overtone never
+                // outlives it.
+                OperatorPatch { detune: s.det, rate_scaling: s.krs, ..op(2, 0, W_SINE, [s.att.saturating_add(6).min(99), s.dec.saturating_add(8).min(95), d2.saturating_add(6).min(97), rel.saturating_sub(2).max(14)], [60, 50, 0, 0], v_mid) },
                 // OP4 modulator -> OP3: upper structure, fast transient too
-                roll(op(3, 0, W_SINE, [s.att.saturating_add(8).min(99), s.dec.saturating_add(28).min(82), d2.saturating_sub(2).max(12), rel.max(16)], [62, 8, 0, 0], 0)),
+                roll(op(3, 0, W_SINE, [s.att.saturating_add(8).min(99), s.dec.saturating_add(28).min(82), d2.saturating_sub(2).max(12), rel.max(16)], [62, 8, 0, 0], v_mod)),
                 // OP5 fundamental carrier: the body, velocity-driven bite.
                 // Two-stage decay: fast D1 drops ~12..18 dB into the level2
                 // sustain knee, slow D2 sings it down to level3 = 0.
-                OperatorPatch { rate_scaling: s.krs, ..op(1, 0, W_SINE, [s.att, s.dec, d2, rel], [76, 62, 0, 0], s.kvs) },
+                OperatorPatch { rate_scaling: s.krs, ..op(1, 0, W_SINE, [s.att, s.dec, d2, rel], [76, 62, 0, 0], v_fund) },
                 // OP6 body modulator — UI 5's fb source — -> OP5: the hammer
                 // transient rides on the fundamental and the level2 sustain
                 // (52) keeps the index alive through the decay.
-                roll(OperatorPatch { rate_scaling: s.krs, ..op(s.mc, s.mf, W_SINE, [s.att.saturating_add(4).min(99), s.dec.saturating_add(6).min(99), d2, rel.saturating_add(2).min(99)], [s.ml, 52, 0, 0], s.kvs.saturating_add(1).min(7)) }),
+                roll(OperatorPatch { rate_scaling: s.krs, ..op(s.mc, s.mf, W_SINE, [s.att.saturating_add(4).min(99), s.dec.saturating_add(6).min(99), d2, rel.saturating_add(2).min(99)], [s.ml, 52, 0, 0], v_mod) }),
             ],
         },
         PianoFam::Warm22 => {
             // Felted/warm grands AND the bell-strike pianos share UI 22;
             // the strike recipes run hotter with near-zero sustain.
             let strike = s.strike;
+            // Carriers track the key at 4..5 and the modulators hotter at
+            // 5..6 (soft notes stay warm); the 2x/3x carriers decay +8/+14
+            // faster than the fundamental and the 1x unison pair shares the
+            // fundamental's decay exactly.
+            let v_car = s.kvs.clamp(4, 5);
+            let v_mod = s.kvs.saturating_add(1).clamp(5, 6);
+            let krs23 = s.krs.clamp(2, 3);
             Patch {
                 name: s.name.into(),
                 group: "piano".into(),
@@ -201,41 +246,45 @@ fn build_piano(s: &PianoSpec) -> Patch {
                 lfo_speed: 30,
                 lfo_delay: 0,
                 lfo_amd: 0,
-                lfo_pmd: 2,
+                lfo_pmd: s.pmd,
                 lfo_wave: 4,
                 volume: s.vol,
                 operators: [
                     // OP1 carrier: fundamental (or strike tone), two-stage
                     // knee at level2; no KLS roll-off on carriers. The warm
-                    // recipe detunes it -2 so OP5 (+3) forms a true unison
-                    // pair around the pitch.
-                    OperatorPatch { detune: if strike { 0 } else { -2 }, rate_scaling: s.krs, ..op(1, 0, W_SINE, [s.att, s.dec, d2, rel], [if strike { 76 } else { 74 }, if strike { 62 } else { 60 }, 0, 0], s.kvs) },
+                    // recipe detunes it (uni: -2, room -3) so OP5 (+3)
+                    // forms a true unison pair around the pitch.
+                    OperatorPatch { detune: s.uni, rate_scaling: s.krs, ..op(1, 0, W_SINE, [s.att, s.dec, d2, rel], [if strike { 76 } else { 74 }, if strike { 62 } else { 60 }, 0, 0], v_car) },
                     // OP2 tine/strike modulator -> OP1: the warm recipe keeps
-                    // an audible level2 sustain (52) so the body stays
+                    // an audible level2 sustain (ml2) so the body stays
                     // modulated through the decay; the strike recipe keeps
-                    // its fast, dead transient.
-                    roll(op(s.mc, s.mf, W_SINE, [s.att.saturating_add(4).min(99), s.dec.saturating_add(if strike { 8 } else { 5 }).min(99), d2, rel.saturating_add(2).min(99)], [s.ml, if strike { 8 } else { 52 }, 0, 0], s.kvs.saturating_add(1).min(7))),
-                    // OP3 carrier: 2x fine 37 for strike inharmonicity, plain 2x warm
-                    op(2, if strike { 37 } else { 0 }, W_SINE, [s.att.saturating_add(6).min(99), s.dec.saturating_sub(6).max(12), d2.saturating_sub(4).max(10), rel.saturating_sub(2).max(12)], [46, 39, 0, 0], 0),
-                    // OP4 carrier 3x (fine 90 = 3.9x when striking)
-                    op(3, if strike { 90 } else { 0 }, W_SINE, [s.att.saturating_add(8).min(99), s.dec.saturating_sub(8).max(10), d2.saturating_sub(6).max(8), rel.saturating_sub(4).max(10)], [if strike { 38 } else { 40 }, if strike { 31 } else { 33 }, 0, 0], 0),
+                    // its fast, dead transient (ml2 8).
+                    roll(op(s.mc, s.mf, W_SINE, [s.att.saturating_add(4).min(99), s.dec.saturating_add(if strike { 8 } else { 5 }).min(99), d2, rel.saturating_add(2).min(99)], [s.ml, s.ml2, 0, 0], v_mod)),
+                    // OP3 carrier: 2x fine 37 for strike inharmonicity, plain
+                    // 2x warm; per-voice level (up3), decays +8 faster than
+                    // the fundamental
+                    OperatorPatch { rate_scaling: krs23, ..op(2, if strike { 37 } else { 0 }, W_SINE, [s.att.saturating_add(6).min(99), s.dec.saturating_add(8).min(95), d2.saturating_add(6).min(97), rel.saturating_sub(2).max(12)], [s.up3, s.up3.saturating_sub(7), 0, 0], v_car) },
+                    // OP4 carrier 3x (fine 90 = 3.9x when striking): per-voice
+                    // level (up4), decays +14 faster than the fundamental
+                    OperatorPatch { rate_scaling: krs23, ..op(3, if strike { 90 } else { 0 }, W_SINE, [s.att.saturating_add(8).min(99), s.dec.saturating_add(14).min(95), d2.saturating_add(10).min(97), rel.saturating_sub(4).max(10)], [s.up4, s.up4.saturating_sub(7), 0, 0], v_car) },
                     // OP5 unison body carrier: the warm recipe runs a true
                     // detuned unison (1x, detune +3, hot levels) alongside
-                    // OP1 (detune -2); the strike recipe keeps its 1.41x
-                    // beating partial.
+                    // OP1 (uni) and mirrors its decay exactly; the strike
+                    // recipe keeps its 1.41x beating partial.
                     OperatorPatch {
                         detune: if strike { 0 } else { 3 },
+                        rate_scaling: s.krs,
                         ..op(
                             1,
                             if strike { 41 } else { 0 },
                             W_SINE,
-                            [s.att.saturating_add(10).min(99), s.dec.saturating_sub(10).max(10), d2.saturating_sub(8).max(8), rel.saturating_sub(6).max(8)],
+                            [s.att.saturating_add(10).min(99), s.dec, d2, rel.saturating_sub(6).max(8)],
                             if strike { [34, 27, 0, 0] } else { [68, 54, 0, 0] },
-                            0
+                            v_car
                         )
                     },
                     // OP6 shimmer modulator -> upper carriers, feedback source
-                    roll(op(if strike { 7 } else { 5 }, if strike { 30 } else { 0 }, W_SINE, [s.att.saturating_add(12).min(99), s.dec.saturating_sub(4).max(12), d2.saturating_sub(2).max(8), rel.max(14)], [if strike { 58 } else { 44 }, if strike { 6 } else { 5 }, 0, 0], 0)),
+                    roll(op(if strike { 7 } else { 5 }, if strike { 30 } else { 0 }, W_SINE, [s.att.saturating_add(12).min(99), s.dec.saturating_sub(4).max(12), d2.saturating_sub(2).max(8), rel.max(14)], [if strike { 58 } else { 44 }, if strike { 6 } else { 5 }, 0, 0], v_mod)),
                 ],
             }
         }
@@ -247,7 +296,7 @@ fn build_piano(s: &PianoSpec) -> Patch {
             lfo_speed: 28,
             lfo_delay: 0,
             lfo_amd: 0,
-            lfo_pmd: 2,
+            lfo_pmd: s.pmd,
             lfo_wave: 4,
             volume: s.vol,
             operators: [
@@ -256,8 +305,9 @@ fn build_piano(s: &PianoSpec) -> Patch {
                 // OP2 hammer modulator with feedback: the bite — the level2
                 // sustain keeps the upright modulated through the decay
                 roll(op(s.mc, s.mf, W_SINE, [s.att.saturating_add(4).min(99), s.dec.saturating_add(6).min(99), d2, rel.saturating_add(2).min(99)], [s.ml, 46, 0, 0], s.kvs.saturating_add(1).min(7))),
-                // OP3 carrier 2x, proportional knee
-                op(2, 0, W_SINE, [s.att.saturating_add(6).min(99), s.dec.saturating_sub(6).max(14), d2.saturating_sub(4).max(10), rel.saturating_sub(2).max(12)], [48, 41, 0, 0], 0),
+                // OP3 carrier 2x, proportional knee; velocity-tracked like
+                // the fundamental so soft hits stay full-bodied
+                OperatorPatch { rate_scaling: s.krs.clamp(2, 3), ..op(2, 0, W_SINE, [s.att.saturating_add(6).min(99), s.dec.saturating_add(6).min(95), d2.saturating_add(4).min(97), rel.saturating_sub(2).max(12)], [48, 41, 0, 0], s.kvs.clamp(4, 5)) },
                 // OP4 modulator -> OP3: 4x upper structure
                 roll(op(4, 0, W_SINE, [s.att.saturating_add(8).min(99), s.dec.saturating_sub(2).max(14), d2.saturating_sub(2).max(10), rel.max(14)], [56, 6, 0, 0], 0)),
                 // OP5 modulator -> OP4: plain 2x shimmer (integer ratio)
@@ -274,7 +324,7 @@ fn build_piano(s: &PianoSpec) -> Patch {
             lfo_speed: 32,
             lfo_delay: 0,
             lfo_amd: 0,
-            lfo_pmd: 3,
+            lfo_pmd: s.pmd,
             lfo_wave: 4,
             volume: s.vol,
             operators: [
@@ -283,8 +333,9 @@ fn build_piano(s: &PianoSpec) -> Patch {
                 OperatorPatch { rate_scaling: s.krs.saturating_add(1).min(7), ..op(1, 0, W_SINE, [s.att, s.dec, d2, rel], [78, 64, 0, 0], s.kvs) },
                 // OP2 tine modulator: hot CP-80 ratio
                 roll(op(s.mc, s.mf, W_SINE, [s.att.saturating_add(4).min(99), s.dec.saturating_add(6).min(99), d2, rel.saturating_add(2).min(99)], [s.ml, 11, 0, 0], s.kvs.saturating_add(1).min(7))),
-                // OP3 carrier 4x: metallic upper, proportional knee
-                op(4, 0, W_SINE, [s.att.saturating_add(6).min(99), s.dec.saturating_sub(6).max(14), d2.saturating_sub(4).max(10), rel.saturating_sub(2).max(12)], [54, 47, 0, 0], 0),
+                // OP3 carrier 4x: metallic upper, proportional knee; decays
+                // faster than the tine fundamental and stays velocity-tracked
+                OperatorPatch { rate_scaling: s.krs.clamp(2, 3), ..op(4, 0, W_SINE, [s.att.saturating_add(6).min(99), s.dec.saturating_add(8).min(95), d2.saturating_add(6).min(97), rel.saturating_sub(2).max(12)], [54, 47, 0, 0], s.kvs.clamp(4, 5)) },
                 // OP4 modulator -> OP3: inharmonic clang
                 roll(op(6, 0, W_SINE, [s.att.saturating_add(8).min(99), s.dec.saturating_sub(2).max(14), d2.saturating_sub(2).max(10), rel.max(14)], [64, 7, 0, 0], 0)),
                 // OP5 modulator -> OP3: 9x shimmer
@@ -302,38 +353,38 @@ fn piano_bank() -> Vec<Patch> {
         // 2x concert brightness, 3x bright bite), per-voice feedback (2..5),
         // UI 5 carrier detune (-3..+3 unison width) and shimmer level. The
         // felted/dream members keep their slow attacks.
-        PianoSpec { name: "GRAND 1", fam: PianoFam::Grand5, mc: 2, mf: 0, ml: 78, att: 88, dec: 48, fb: 3, det: 0, shim: 44, krs: 3, kls_rd: 0, kls_rc: 0, kvs: 5, vol: 80, strike: false },
-        PianoSpec { name: "GRAND 2", fam: PianoFam::Grand5, mc: 1, mf: 0, ml: 74, att: 86, dec: 44, fb: 2, det: -2, shim: 40, krs: 3, kls_rd: 0, kls_rc: 0, kvs: 5, vol: 78, strike: false },
-        PianoSpec { name: "GRAND 3", fam: PianoFam::Grand5, mc: 3, mf: 0, ml: 82, att: 90, dec: 52, fb: 4, det: 2, shim: 50, krs: 4, kls_rd: 0, kls_rc: 0, kvs: 6, vol: 82, strike: false },
-        PianoSpec { name: "WARM GRAND", fam: PianoFam::Warm22, mc: 1, mf: 0, ml: 62, att: 86, dec: 40, fb: 3, det: 0, shim: 0, krs: 2, kls_rd: 0, kls_rc: 0, kvs: 4, vol: 76, strike: false },
-        PianoSpec { name: "BRIGHT GRAND", fam: PianoFam::Grand5, mc: 3, mf: 0, ml: 88, att: 92, dec: 54, fb: 5, det: 3, shim: 62, krs: 4, kls_rd: 30, kls_rc: 1, kvs: 6, vol: 84, strike: false },
-        PianoSpec { name: "FELT GRAND", fam: PianoFam::Warm22, mc: 1, mf: 0, ml: 55, att: 64, dec: 36, fb: 2, det: 0, shim: 0, krs: 2, kls_rd: 0, kls_rc: 0, kvs: 3, vol: 72, strike: false },
-        PianoSpec { name: "ROOM GRAND", fam: PianoFam::Warm22, mc: 2, mf: 0, ml: 60, att: 86, dec: 42, fb: 3, det: 0, shim: 0, krs: 2, kls_rd: 0, kls_rc: 0, kvs: 4, vol: 74, strike: false },
-        PianoSpec { name: "CINEMATIC PIANO", fam: PianoFam::Warm22, mc: 3, mf: 0, ml: 66, att: 88, dec: 40, fb: 4, det: 0, shim: 0, krs: 2, kls_rd: 0, kls_rc: 0, kvs: 5, vol: 78, strike: false },
-        PianoSpec { name: "DARK PIANO", fam: PianoFam::Warm22, mc: 2, mf: 0, ml: 58, att: 86, dec: 42, fb: 2, det: 0, shim: 0, krs: 2, kls_rd: 0, kls_rc: 0, kvs: 3, vol: 74, strike: false },
-        PianoSpec { name: "SHIMMER PIANO", fam: PianoFam::Grand5, mc: 2, mf: 0, ml: 84, att: 90, dec: 46, fb: 4, det: -3, shim: 66, krs: 4, kls_rd: 26, kls_rc: 1, kvs: 5, vol: 78, strike: false },
+        PianoSpec { name: "GRAND 1", fam: PianoFam::Grand5, mc: 2, mf: 0, ml: 78, att: 88, dec: 48, fb: 3, det: 0, shim: 44, krs: 3, kls_rd: 20, kls_rc: 1, kbp: 45, pmd: 0, ml2: 0, up3: 0, up4: 0, uni: 0, kvs: 5, vol: 80, strike: false },
+        PianoSpec { name: "GRAND 2", fam: PianoFam::Grand5, mc: 1, mf: 0, ml: 74, att: 86, dec: 44, fb: 2, det: -2, shim: 40, krs: 3, kls_rd: 18, kls_rc: 1, kbp: 45, pmd: 0, ml2: 0, up3: 0, up4: 0, uni: 0, kvs: 5, vol: 78, strike: false },
+        PianoSpec { name: "GRAND 3", fam: PianoFam::Grand5, mc: 3, mf: 0, ml: 82, att: 90, dec: 52, fb: 4, det: 2, shim: 50, krs: 4, kls_rd: 24, kls_rc: 1, kbp: 45, pmd: 0, ml2: 0, up3: 0, up4: 0, uni: 0, kvs: 6, vol: 82, strike: false },
+        PianoSpec { name: "WARM GRAND", fam: PianoFam::Warm22, mc: 1, mf: 0, ml: 62, att: 86, dec: 40, fb: 3, det: 0, shim: 0, krs: 2, kls_rd: 0, kls_rc: 0, kbp: 43, pmd: 0, ml2: 52, up3: 46, up4: 40, uni: -2, kvs: 4, vol: 76, strike: false },
+        PianoSpec { name: "BRIGHT GRAND", fam: PianoFam::Grand5, mc: 3, mf: 0, ml: 88, att: 92, dec: 54, fb: 5, det: 3, shim: 62, krs: 4, kls_rd: 30, kls_rc: 1, kbp: 43, pmd: 0, ml2: 0, up3: 0, up4: 0, uni: 0, kvs: 6, vol: 84, strike: false },
+        PianoSpec { name: "FELT GRAND", fam: PianoFam::Warm22, mc: 1, mf: 0, ml: 46, att: 64, dec: 36, fb: 2, det: 0, shim: 0, krs: 2, kls_rd: 0, kls_rc: 0, kbp: 43, pmd: 0, ml2: 52, up3: 28, up4: 20, uni: -2, kvs: 3, vol: 72, strike: false },
+        PianoSpec { name: "ROOM GRAND", fam: PianoFam::Warm22, mc: 2, mf: 0, ml: 64, att: 86, dec: 38, fb: 3, det: 0, shim: 0, krs: 2, kls_rd: 0, kls_rc: 0, kbp: 43, pmd: 0, ml2: 52, up3: 46, up4: 40, uni: -3, kvs: 4, vol: 74, strike: false },
+        PianoSpec { name: "CINEMATIC PIANO", fam: PianoFam::Warm22, mc: 2, mf: 0, ml: 66, att: 88, dec: 34, fb: 4, det: 0, shim: 0, krs: 2, kls_rd: 24, kls_rc: 1, kbp: 45, pmd: 2, ml2: 52, up3: 46, up4: 40, uni: -2, kvs: 5, vol: 78, strike: false },
+        PianoSpec { name: "DARK PIANO", fam: PianoFam::Warm22, mc: 1, mf: 0, ml: 50, att: 82, dec: 42, fb: 1, det: 0, shim: 0, krs: 2, kls_rd: 0, kls_rc: 0, kbp: 43, pmd: 0, ml2: 36, up3: 30, up4: 22, uni: -2, kvs: 3, vol: 74, strike: false },
+        PianoSpec { name: "SHIMMER PIANO", fam: PianoFam::Grand5, mc: 2, mf: 0, ml: 84, att: 90, dec: 46, fb: 4, det: -3, shim: 66, krs: 4, kls_rd: 26, kls_rc: 1, kbp: 43, pmd: 2, ml2: 0, up3: 0, up4: 0, uni: 0, kvs: 5, vol: 78, strike: false },
         // UI 2 uprights: 3x bright bite (muted runs a darker 2x)
-        PianoSpec { name: "UPRIGHT 1", fam: PianoFam::Upright2, mc: 3, mf: 0, ml: 80, att: 88, dec: 60, fb: 4, det: 0, shim: 0, krs: 3, kls_rd: 0, kls_rc: 0, kvs: 4, vol: 74, strike: false },
-        PianoSpec { name: "UPRIGHT 2", fam: PianoFam::Upright2, mc: 3, mf: 0, ml: 76, att: 86, dec: 64, fb: 4, det: 0, shim: 0, krs: 3, kls_rd: 0, kls_rc: 0, kvs: 4, vol: 72, strike: false },
-        PianoSpec { name: "UPRIGHT WARM", fam: PianoFam::Warm22, mc: 1, mf: 0, ml: 60, att: 86, dec: 36, fb: 2, det: 0, shim: 0, krs: 2, kls_rd: 0, kls_rc: 0, kvs: 3, vol: 72, strike: false },
-        PianoSpec { name: "FELT UPRIGHT", fam: PianoFam::Warm22, mc: 1, mf: 0, ml: 54, att: 64, dec: 30, fb: 2, det: 0, shim: 0, krs: 2, kls_rd: 0, kls_rc: 0, kvs: 3, vol: 70, strike: false },
-        PianoSpec { name: "STUDIO UPRIGHT", fam: PianoFam::Upright2, mc: 3, mf: 0, ml: 82, att: 90, dec: 58, fb: 4, det: 0, shim: 0, krs: 3, kls_rd: 0, kls_rc: 0, kvs: 5, vol: 76, strike: false },
-        PianoSpec { name: "MUTED UPRIGHT", fam: PianoFam::Upright2, mc: 2, mf: 0, ml: 74, att: 86, dec: 68, fb: 3, det: 0, shim: 0, krs: 3, kls_rd: 0, kls_rc: 0, kvs: 3, vol: 70, strike: false },
+        PianoSpec { name: "UPRIGHT 1", fam: PianoFam::Upright2, mc: 3, mf: 0, ml: 80, att: 88, dec: 60, fb: 4, det: 0, shim: 0, krs: 3, kls_rd: 0, kls_rc: 0, kbp: 43, pmd: 2, ml2: 0, up3: 0, up4: 0, uni: 0, kvs: 4, vol: 74, strike: false },
+        PianoSpec { name: "UPRIGHT 2", fam: PianoFam::Upright2, mc: 3, mf: 0, ml: 76, att: 86, dec: 64, fb: 4, det: 0, shim: 0, krs: 3, kls_rd: 0, kls_rc: 0, kbp: 43, pmd: 2, ml2: 0, up3: 0, up4: 0, uni: 0, kvs: 4, vol: 72, strike: false },
+        PianoSpec { name: "UPRIGHT WARM", fam: PianoFam::Warm22, mc: 1, mf: 0, ml: 60, att: 86, dec: 36, fb: 2, det: 0, shim: 0, krs: 2, kls_rd: 0, kls_rc: 0, kbp: 43, pmd: 0, ml2: 52, up3: 46, up4: 40, uni: -2, kvs: 3, vol: 72, strike: false },
+        PianoSpec { name: "FELT UPRIGHT", fam: PianoFam::Warm22, mc: 1, mf: 0, ml: 54, att: 64, dec: 30, fb: 2, det: 0, shim: 0, krs: 2, kls_rd: 0, kls_rc: 0, kbp: 43, pmd: 0, ml2: 52, up3: 46, up4: 40, uni: -2, kvs: 3, vol: 70, strike: false },
+        PianoSpec { name: "STUDIO UPRIGHT", fam: PianoFam::Upright2, mc: 3, mf: 0, ml: 82, att: 90, dec: 58, fb: 4, det: 0, shim: 0, krs: 3, kls_rd: 0, kls_rc: 0, kbp: 43, pmd: 2, ml2: 0, up3: 0, up4: 0, uni: 0, kvs: 5, vol: 76, strike: false },
+        PianoSpec { name: "MUTED UPRIGHT", fam: PianoFam::Upright2, mc: 2, mf: 0, ml: 74, att: 86, dec: 68, fb: 3, det: 0, shim: 0, krs: 3, kls_rd: 0, kls_rc: 0, kbp: 43, pmd: 2, ml2: 0, up3: 0, up4: 0, uni: 0, kvs: 3, vol: 70, strike: false },
         // UI 7 metallic family: fractional tine ratios are reserved for
         // PREPARED and SPARKLE; HYBRID stays on an integer 4x tine.
-        PianoSpec { name: "PREPARED PIANO", fam: PianoFam::Cp7, mc: 7, mf: 37, ml: 84, att: 74, dec: 44, fb: 4, det: 0, shim: 0, krs: 3, kls_rd: 0, kls_rc: 0, kvs: 5, vol: 78, strike: false },
-        PianoSpec { name: "HYBRID PIANO", fam: PianoFam::Cp7, mc: 4, mf: 0, ml: 80, att: 88, dec: 48, fb: 4, det: 0, shim: 0, krs: 3, kls_rd: 0, kls_rc: 0, kvs: 5, vol: 78, strike: false },
+        PianoSpec { name: "PREPARED PIANO", fam: PianoFam::Cp7, mc: 7, mf: 37, ml: 84, att: 74, dec: 44, fb: 4, det: 0, shim: 0, krs: 3, kls_rd: 0, kls_rc: 0, kbp: 43, pmd: 3, ml2: 0, up3: 0, up4: 0, uni: 0, kvs: 5, vol: 78, strike: false },
+        PianoSpec { name: "HYBRID PIANO", fam: PianoFam::Cp7, mc: 4, mf: 0, ml: 80, att: 88, dec: 48, fb: 4, det: 0, shim: 0, krs: 3, kls_rd: 0, kls_rc: 0, kbp: 43, pmd: 3, ml2: 0, up3: 0, up4: 0, uni: 0, kvs: 5, vol: 78, strike: false },
         // UI 22 strike family: the only voices allowed inharmonic carrier
         // ratios (1.41x/2.37x/3.9x) and near-zero sustain.
-        PianoSpec { name: "BELL PIANO", fam: PianoFam::Warm22, mc: 14, mf: 0, ml: 86, att: 80, dec: 50, fb: 4, det: 0, shim: 0, krs: 4, kls_rd: 0, kls_rc: 0, kvs: 6, vol: 80, strike: true },
-        PianoSpec { name: "GLITTER PIANO", fam: PianoFam::Warm22, mc: 5, mf: 0, ml: 90, att: 78, dec: 48, fb: 4, det: 0, shim: 0, krs: 4, kls_rd: 36, kls_rc: 0, kvs: 6, vol: 80, strike: true },
-        PianoSpec { name: "TOY PIANO", fam: PianoFam::Warm22, mc: 5, mf: 0, ml: 84, att: 82, dec: 40, fb: 4, det: 0, shim: 0, krs: 4, kls_rd: 30, kls_rc: 0, kvs: 6, vol: 76, strike: true },
+        PianoSpec { name: "BELL PIANO", fam: PianoFam::Warm22, mc: 14, mf: 0, ml: 86, att: 80, dec: 50, fb: 4, det: 0, shim: 0, krs: 4, kls_rd: 0, kls_rc: 0, kbp: 43, pmd: 0, ml2: 8, up3: 46, up4: 38, uni: 0, kvs: 6, vol: 80, strike: true },
+        PianoSpec { name: "GLITTER PIANO", fam: PianoFam::Warm22, mc: 5, mf: 0, ml: 90, att: 78, dec: 48, fb: 4, det: 0, shim: 0, krs: 4, kls_rd: 36, kls_rc: 0, kbp: 43, pmd: 0, ml2: 8, up3: 46, up4: 38, uni: 0, kvs: 6, vol: 80, strike: true },
+        PianoSpec { name: "TOY PIANO", fam: PianoFam::Warm22, mc: 5, mf: 0, ml: 84, att: 82, dec: 40, fb: 4, det: 0, shim: 0, krs: 4, kls_rd: 30, kls_rc: 0, kbp: 43, pmd: 0, ml2: 8, up3: 46, up4: 38, uni: 0, kvs: 6, vol: 76, strike: true },
         // Back to the grand family for the tail names (all integer ratios)
-        PianoSpec { name: "SALOON PIANO", fam: PianoFam::Grand5, mc: 3, mf: 0, ml: 76, att: 88, dec: 42, fb: 4, det: 2, shim: 48, krs: 3, kls_rd: 0, kls_rc: 0, kvs: 4, vol: 74, strike: false },
-        PianoSpec { name: "HALL PIANO", fam: PianoFam::Grand5, mc: 2, mf: 0, ml: 80, att: 88, dec: 40, fb: 3, det: 0, shim: 50, krs: 3, kls_rd: 0, kls_rc: 0, kvs: 5, vol: 78, strike: false },
-        PianoSpec { name: "LOW GRAND", fam: PianoFam::Grand5, mc: 1, mf: 0, ml: 74, att: 86, dec: 46, fb: 2, det: -2, shim: 38, krs: 2, kls_rd: 0, kls_rc: 0, kvs: 4, vol: 76, strike: false },
-        PianoSpec { name: "SPARKLE GRAND", fam: PianoFam::Cp7, mc: 2, mf: 84, ml: 88, att: 74, dec: 48, fb: 4, det: 0, shim: 0, krs: 4, kls_rd: 34, kls_rc: 0, kvs: 6, vol: 80, strike: false },
-        PianoSpec { name: "DREAM PIANO", fam: PianoFam::Grand5, mc: 2, mf: 0, ml: 78, att: 68, dec: 52, fb: 3, det: -2, shim: 42, krs: 2, kls_rd: 22, kls_rc: 1, kvs: 4, vol: 74, strike: false },
+        PianoSpec { name: "SALOON PIANO", fam: PianoFam::Grand5, mc: 3, mf: 0, ml: 76, att: 88, dec: 42, fb: 4, det: 2, shim: 48, krs: 3, kls_rd: 0, kls_rc: 0, kbp: 43, pmd: 0, ml2: 0, up3: 0, up4: 0, uni: 0, kvs: 4, vol: 74, strike: false },
+        PianoSpec { name: "HALL PIANO", fam: PianoFam::Grand5, mc: 2, mf: 0, ml: 80, att: 88, dec: 40, fb: 3, det: 0, shim: 50, krs: 3, kls_rd: 0, kls_rc: 0, kbp: 43, pmd: 0, ml2: 0, up3: 0, up4: 0, uni: 0, kvs: 5, vol: 78, strike: false },
+        PianoSpec { name: "LOW GRAND", fam: PianoFam::Grand5, mc: 1, mf: 0, ml: 74, att: 86, dec: 46, fb: 2, det: -2, shim: 38, krs: 2, kls_rd: 0, kls_rc: 0, kbp: 43, pmd: 0, ml2: 0, up3: 0, up4: 0, uni: 0, kvs: 4, vol: 76, strike: false },
+        PianoSpec { name: "SPARKLE GRAND", fam: PianoFam::Cp7, mc: 2, mf: 84, ml: 88, att: 74, dec: 48, fb: 4, det: 0, shim: 0, krs: 4, kls_rd: 34, kls_rc: 0, kbp: 43, pmd: 3, ml2: 0, up3: 0, up4: 0, uni: 0, kvs: 6, vol: 80, strike: false },
+        PianoSpec { name: "DREAM PIANO", fam: PianoFam::Grand5, mc: 2, mf: 0, ml: 78, att: 68, dec: 52, fb: 3, det: -2, shim: 42, krs: 2, kls_rd: 22, kls_rc: 1, kbp: 43, pmd: 0, ml2: 0, up3: 0, up4: 0, uni: 0, kvs: 4, vol: 74, strike: false },
     ];
     SPECS.iter().map(build_piano).collect()
 }// ────────────────────────────────────────────────────────────── e.piano ───
@@ -1502,13 +1553,13 @@ mod tests {
             .unwrap_or_else(|| panic!("no bank instrument named {name:?}"))
     }
 
-    /// Render one held note (velocity 100) for `dur_s` seconds and return
-    /// the left-channel mono signal.
-    fn render_mono_note(patch: &Patch, note: u8, dur_s: f32) -> Vec<f32> {
+    /// Render one held note at `vel` for `dur_s` seconds and return the
+    /// left-channel mono signal.
+    fn render_mono_note(patch: &Patch, note: u8, dur_s: f32, vel: u8) -> Vec<f32> {
         let rate = 44100.0f32;
         let frames = (dur_s * rate) as usize;
         let mut eng = Engine::new(patch.clone());
-        eng.note_on(note, 100);
+        eng.note_on(note, vel);
         let mut buf = vec![0.0f32; frames * 2];
         eng.render(&mut buf, rate);
         buf.chunks(2).map(|f| f[0]).collect()
@@ -1549,7 +1600,7 @@ mod tests {
         // Plucks: audible attack, dead by 350..480 ms.
         for name in ["PIZZICATO", "STACCATO STRINGS"] {
             let p = find_patch(&bank, name);
-            let s = render_mono_note(&p, 60, 0.5);
+            let s = render_mono_note(&p, 60, 0.5, 100);
             let early = window_rms(&s, rate, 5.0, 60.0);
             let late = window_rms(&s, rate, 350.0, 480.0);
             assert!(
@@ -1566,7 +1617,7 @@ mod tests {
         // 350..450 ms for the sustaining grands and EPs.
         for name in ["GRAND 1", "CINEMATIC PIANO", "HALL PIANO", "SUITCASE EP"] {
             let p = find_patch(&bank, name);
-            let s = render_mono_note(&p, 60, 0.5);
+            let s = render_mono_note(&p, 60, 0.5, 100);
             let early = window_rms(&s, rate, 5.0, 70.0);
             let sustain = window_rms(&s, rate, 350.0, 450.0);
             assert!(
@@ -1583,7 +1634,7 @@ mod tests {
         // and within half of the mid window.
         for name in ["WARM STRINGS", "CHURCH ORGAN"] {
             let p = find_patch(&bank, name);
-            let s = render_mono_note(&p, 60, 0.6);
+            let s = render_mono_note(&p, 60, 0.6, 100);
             let mid = window_rms(&s, rate, 150.0, 250.0);
             let late = window_rms(&s, rate, 450.0, 580.0);
             assert!(
@@ -1626,8 +1677,8 @@ mod tests {
         // 45% as loud as C4 — tamed brightness, never silenced volume.
         for name in ["BRIGHT GRAND", "GLOCKENSPIEL", "GLASS EP", "CHIME BELLS"] {
             let p = find_patch(&bank, name);
-            let c4 = render_mono_note(&p, 60, 0.3);
-            let c6 = render_mono_note(&p, 84, 0.3);
+            let c4 = render_mono_note(&p, 60, 0.3, 100);
+            let c6 = render_mono_note(&p, 84, 0.3, 100);
             let pk4 = c4.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
             let pk6 = c6.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
             assert!(
@@ -1686,5 +1737,85 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Dynamics QA: every piano voice must scale with the key — render C4 at
+    /// velocity 35 and 115 and require at least 2x the RMS at the harder hit.
+    /// Catches a velocity-0 carrier or primary modulator pinning the voice at
+    /// one level instead of tracking the player.
+    #[test]
+    fn piano_dynamics_scale_with_velocity() {
+        let rate = 44100.0f32;
+        for p in factory_bank().iter().filter(|p| p.group == "piano") {
+            let lo = window_rms(&render_mono_note(&p, 60, 0.3, 35), rate, 0.0, 300.0);
+            let hi = window_rms(&render_mono_note(&p, 60, 0.3, 115), rate, 0.0, 300.0);
+            assert!(
+                hi >= 2.0 * lo,
+                "{}: velocity scaling too weak (rms {lo:.5} at vel 35 vs {hi:.5} at vel 115)",
+                p.name
+            );
+        }
+    }
+
+    /// Harmonic-decay QA: higher partials must never ring longer than the
+    /// fundamental — in the UI 5 and UI 22 pianos every carrier above 1x
+    /// decays at least as fast (rate2 >= fundamental rate2) and carries
+    /// keyboard rate scaling — and the dark voices must measure darker than
+    /// the warm/room grands.
+    #[test]
+    fn piano_harmonics_decay_faster_than_fundamental() {
+        let bank = factory_bank();
+        for p in bank.iter().filter(|p| p.group == "piano") {
+            if p.algorithm != 4 && p.algorithm != 21 {
+                continue; // UI 5 and UI 22 only
+            }
+            let alg = crate::dx7::algorithm::ALGORITHMS[p.algorithm as usize];
+            let fund = p
+                .operators
+                .iter()
+                .enumerate()
+                .find(|(i, op)| alg.carriers[*i] && op.level1 > 0 && op.freq_coarse == 1)
+                .unwrap_or_else(|| panic!("{}: no active 1x carrier", p.name));
+            for (i, op) in p.operators.iter().enumerate() {
+                if !alg.carriers[i] || op.level1 == 0 || op.freq_coarse <= 1 {
+                    continue;
+                }
+                assert!(
+                    op.rate2 >= fund.1.rate2,
+                    "{}: OP{} ({}x) rate2 {} outlives the fundamental's {}",
+                    p.name,
+                    i + 1,
+                    op.freq_coarse,
+                    op.rate2,
+                    fund.1.rate2
+                );
+                assert!(
+                    op.rate_scaling >= 2,
+                    "{}: OP{} ({}x) carries no keyboard rate scaling",
+                    p.name,
+                    i + 1,
+                    op.freq_coarse
+                );
+            }
+        }
+        // Darkness ordering: DARK PIANO must measure darker than WARM GRAND
+        // and ROOM GRAND. Raw zero-crossing counts cannot see this — every
+        // UI 22 voice sits at the fundamental's crossing rate to six decimals
+        // (the 2x/3x partials are ~20 dB down and never flip the composite
+        // sign) — so the darkness proxy is the RMS of the first difference,
+        // which weights each partial by its harmonic number and adds them in
+        // energy: voices with stronger upper structure measure brighter.
+        let brightness = |name: &str| {
+            let p = find_patch(&bank, name);
+            let sig = render_mono_note(&p, 60, 0.3, 100);
+            let d: Vec<f32> = sig.windows(2).map(|w| w[0] - w[1]).collect();
+            let late = ((0.05 * 44100.0) as usize).min(d.len());
+            (d[late..].iter().map(|x| x * x).sum::<f32>() / (d.len() - late) as f32).sqrt()
+        };
+        let dark = brightness("DARK PIANO");
+        let warm = brightness("WARM GRAND");
+        let room = brightness("ROOM GRAND");
+        assert!(dark < warm, "DARK PIANO brightness {dark:.6} not darker than WARM GRAND {warm:.6}");
+        assert!(dark < room, "DARK PIANO brightness {dark:.6} not darker than ROOM GRAND {room:.6}");
     }
 }
