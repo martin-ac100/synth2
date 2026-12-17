@@ -104,6 +104,16 @@ fn default_true() -> bool {
     true
 }
 
+/// serde default for `Patch::reverb_decay`: a medium room.
+fn default_reverb_decay() -> u8 {
+    55
+}
+
+/// serde default for `Patch::reverb_damp`: moderate HF absorption.
+fn default_reverb_damp() -> u8 {
+    45
+}
+
 impl Default for OperatorPatch {
     fn default() -> Self {
         Self {
@@ -164,6 +174,21 @@ pub struct Patch {
     /// field existed loading with sync on.
     #[serde(default = "default_true")]
     pub osc_key_sync: bool,
+    /// Room reverb wet mix 0..=99 (0 = bypassed): the engine runs the dry
+    /// pair through the 4-channel Hadamard FDN in [`crate::dx7::fx`] and
+    /// blends wet in by this amount. `#[serde(default)]` keeps patches
+    /// saved before the reverb landed loading dry.
+    #[serde(default)]
+    pub reverb_mix: u8,
+    /// Reverb decay 0..=99 (tail length): 0 is a short room, 99 a long
+    /// hall. `#[serde(default = "default_reverb_decay")]` keeps legacy
+    /// patches at a medium room.
+    #[serde(default = "default_reverb_decay")]
+    pub reverb_decay: u8,
+    /// Reverb HF damping 0..=99: more damping absorbs highs on every loop
+    /// pass, darkening the tail. `#[serde(default = "default_reverb_damp")]`.
+    #[serde(default = "default_reverb_damp")]
+    pub reverb_damp: u8,
 }
 
 impl Default for Patch {
@@ -181,6 +206,9 @@ impl Default for Patch {
             volume: 75,
             operators: std::array::from_fn(|_| OperatorPatch::default()),
             osc_key_sync: true,
+            reverb_mix: 0,
+            reverb_decay: 55,
+            reverb_damp: 45,
         }
     }
 }
@@ -243,6 +271,9 @@ impl Patch {
         self.lfo_pmd = self.lfo_pmd.min(99);
         self.lfo_wave = self.lfo_wave.min(5);
         self.volume = self.volume.min(99);
+        self.reverb_mix = self.reverb_mix.min(99);
+        self.reverb_decay = self.reverb_decay.min(99);
+        self.reverb_damp = self.reverb_damp.min(99);
         for op in &mut self.operators {
             op.freq_coarse = op.freq_coarse.min(31);
             op.freq_fine = op.freq_fine.min(99);
@@ -288,6 +319,9 @@ pub static PRESETS: LazyLock<Vec<Patch>> = LazyLock::new(|| vec![
         lfo_wave: 4,
         volume: 80,
         osc_key_sync: true,
+        reverb_mix: 0,
+        reverb_decay: 55,
+        reverb_damp: 45,
         operators: [
             // OP1 carrier (ratio 1.0)
             OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, output_level: 99, rate1: 72, rate2: 48, rate3: 32, rate4: 52, level1: 71, level2: 54, level3: 37, level4: 14, velocity: 5, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
@@ -313,6 +347,9 @@ pub static PRESETS: LazyLock<Vec<Patch>> = LazyLock::new(|| vec![
         lfo_wave: 4,
         volume: 84,
         osc_key_sync: true,
+        reverb_mix: 0,
+        reverb_decay: 55,
+        reverb_damp: 45,
         operators: [
             // OP1 carrier (ratio 1.0)
             OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, output_level: 99, rate1: 85, rate2: 60, rate3: 40, rate4: 65, level1: 77, level2: 59, level3: 41, level4: 21, velocity: 6, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
@@ -336,6 +373,9 @@ pub static PRESETS: LazyLock<Vec<Patch>> = LazyLock::new(|| vec![
         lfo_wave: 4,
         volume: 72,
         osc_key_sync: true,
+        reverb_mix: 0,
+        reverb_decay: 55,
+        reverb_damp: 45,
         operators: [
             // OP1 carrier, slow attack
             OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, output_level: 99, rate1: 35, rate2: 30, rate3: 25, rate4: 30, level1: 74, level2: 59, level3: 44, level4: 27, velocity: 2, ams: 1, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
@@ -363,6 +403,9 @@ pub static PRESETS: LazyLock<Vec<Patch>> = LazyLock::new(|| vec![
         lfo_wave: 4,
         volume: 82,
         osc_key_sync: true,
+        reverb_mix: 0,
+        reverb_decay: 55,
+        reverb_damp: 45,
         operators: [
             OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, output_level: 99, rate1: 60, rate2: 45, rate3: 35, rate4: 45, level1: 77, level2: 61, level3: 47, level4: 29, velocity: 7, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
             OperatorPatch { freq_coarse: 2, freq_fine: 0, detune: 0, waveform: 1, output_level: 99, rate1: 62, rate2: 50, rate3: 38, rate4: 48, level1: 61, level2: 44, level3: 31, level4: 17, velocity: 5, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
@@ -384,6 +427,9 @@ pub static PRESETS: LazyLock<Vec<Patch>> = LazyLock::new(|| vec![
         lfo_wave: 4,
         volume: 78,
         osc_key_sync: true,
+        reverb_mix: 0,
+        reverb_decay: 55,
+        reverb_damp: 45,
         operators: [
             OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, output_level: 99, rate1: 90, rate2: 50, rate3: 30, rate4: 45, level1: 74, level2: 54, level3: 34, level4: 14, velocity: 6, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
             OperatorPatch { freq_coarse: 5, freq_fine: 0, detune: 0, waveform: 1, output_level: 99, rate1: 92, rate2: 65, rate3: 45, rate4: 55, level1: 59, level2: 39, level3: 24, level4: 11, velocity: 4, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
@@ -410,6 +456,9 @@ pub static PRESETS: LazyLock<Vec<Patch>> = LazyLock::new(|| vec![
         lfo_wave: 4,
         volume: 70,
         osc_key_sync: true,
+        reverb_mix: 0,
+        reverb_decay: 55,
+        reverb_damp: 45,
         operators: [
             // OP1: 16' sub-octave (ratio 0.5) — cathedral weight
             OperatorPatch { freq_coarse: 0, freq_fine: 0, detune: 0, waveform: 1, output_level: 99, rate1: 82, rate2: 30, rate3: 30, rate4: 58, level1: 71, level2: 71, level3: 71, level4: 0, velocity: 3, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
@@ -443,6 +492,9 @@ pub static PRESETS: LazyLock<Vec<Patch>> = LazyLock::new(|| vec![
         lfo_wave: 4,
         volume: 71,
         osc_key_sync: true,
+        reverb_mix: 0,
+        reverb_decay: 55,
+        reverb_damp: 45,
         operators: [
             // OP1 carrier 1x: the body
             OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, output_level: 99, rate1: 78, rate2: 52, rate3: 40, rate4: 46, level1: 79, level2: 61, level3: 55, level4: 0, velocity: 6, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },

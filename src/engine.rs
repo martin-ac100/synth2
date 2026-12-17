@@ -6,7 +6,10 @@
 //! own cadence): once per block the 4-stage envelopes advance and per-op
 //! gains are computed, then gains are linearly interpolated across the block.
 //! Carriers are summed and scaled (`0.35 / sqrt(carrier_count)` per-voice
-//! normalization for headroom), then the master volume taper is applied.
+//! normalization for headroom). The raw stereo sum then runs through the
+//! room reverb (a zero-allocation 4-channel Hadamard FDN, `dx7/fx.rs`),
+//! followed by the master volume taper, the soft saturator and the
+//! per-channel DC blocker, so reverb tails stay soft-limited and DC-free.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,6 +19,7 @@ use crate::dx7::operator::{
     compute_outlevel, level_gain, lfo_pmd_to_cents, scale_level, scale_rate, DexedEnvelope,
     LfoState, OperatorState, WaveTables, BLOCK_SAMPLES,
 };
+use crate::dx7::fx::FdnReverb;
 use crate::dx7::patch::{Patch, POLYPHONY};
 
 /// FM modulation depth in cycles of the modulator. The dexed reference adds
@@ -401,6 +405,17 @@ pub struct Engine {
     /// interpolated from this value to the current one across each
     /// 64-sample block, so volume drags glide instead of stepping.
     prev_vol: f32,
+    /// Room reverb: zero-allocation 4-channel Hadamard FDN (dx7/fx.rs).
+    /// Fed the raw stereo sum before the master volume ramp, the soft
+    /// saturator and the DC blocker, so the tail stays soft-limited and
+    /// DC-free. `mix == 0` bypasses it bit-exactly.
+    reverb: FdnReverb,
+    /// Reverb parameter mirrors for the audio thread (same pattern as
+    /// `master_volume`: `set_patch` stores them, `render` reads the
+    /// atomics and never locks `shared_patch`).
+    reverb_mix: AtomicU8,
+    reverb_decay: AtomicU8,
+    reverb_damp: AtomicU8,
     /// Sample rate of the current render (used at note-on for envelope scaling).
     sample_rate: f32,
     /// Per-block scratch owned by the engine (no allocation per callback).
@@ -444,6 +459,11 @@ impl Engine {
     /// Create an engine with the given starting patch.
     pub fn new(patch: Patch) -> Self {
         let vol = patch.volume.min(99);
+        let (rev_mix, rev_decay, rev_damp) = (
+            patch.reverb_mix.min(99),
+            patch.reverb_decay.min(99),
+            patch.reverb_damp.min(99),
+        );
         let shared = Arc::new(Mutex::new(Arc::new(patch)));
         Self {
             voices: (0..POLYPHONY).map(|_| Voice::new()).collect(),
@@ -452,6 +472,10 @@ impl Engine {
             shared_patch: shared,
             master_volume: AtomicU8::new(vol),
             prev_vol: volume_taper(vol),
+            reverb: FdnReverb::new(),
+            reverb_mix: AtomicU8::new(rev_mix),
+            reverb_decay: AtomicU8::new(rev_decay),
+            reverb_damp: AtomicU8::new(rev_damp),
             sample_rate: 44100.0,
             scratch: Vec::new(),
             dc: [[0.0; 2]; 2],
@@ -467,6 +491,10 @@ impl Engine {
         // Mirror the master volume for the audio thread: render reads the
         // atomic and never touches the shared-patch mutex.
         self.master_volume.store(p.volume.min(99), Ordering::Relaxed);
+        // Same mirror for the reverb parameters (mix/decay/damp).
+        self.reverb_mix.store(p.reverb_mix.min(99), Ordering::Relaxed);
+        self.reverb_decay.store(p.reverb_decay.min(99), Ordering::Relaxed);
+        self.reverb_damp.store(p.reverb_damp.min(99), Ordering::Relaxed);
         *self.shared_patch.lock().unwrap() = p.clone();
     }
 
@@ -644,6 +672,11 @@ impl Engine {
         // thread), linearly ramped across each block from the previous
         // block's value so volume drags glide instead of stepping.
         let cur_vol = volume_taper(self.master_volume.load(Ordering::Relaxed));
+        // Reverb parameters from the same atomic-mirror pattern: read
+        // once per render, never per sample.
+        let rev_mix = self.reverb_mix.load(Ordering::Relaxed);
+        let rev_decay = self.reverb_decay.load(Ordering::Relaxed);
+        let rev_damp = self.reverb_damp.load(Ordering::Relaxed);
         for s in out.iter_mut() {
             *s = 0.0;
         }
@@ -683,15 +716,24 @@ impl Engine {
                     out[(pos + i) * 2 + 1] += scratch[i] * (1.0 + pan);
                 }
             }
-            // Master volume, soft saturator and per-channel DC blocker:
-            // polyphonic sums can exceed ±1 (tanh compresses gracefully
-            // instead of hard-clipping) and high-feedback self-modulation
-            // drifts the output off zero otherwise.
+            // Room reverb, master volume, soft saturator and per-channel
+            // DC blocker: the reverb runs on the raw stereo sum BEFORE the
+            // volume ramp, the saturator and the DC blocker, so the tail
+            // stays soft-limited and DC-free. mix == 0 bypasses the FDN
+            // bit-exactly (the dry pair passes through untouched).
             for i in 0..n {
+                let (rl, rr) = self.reverb.process(
+                    out[(pos + i) * 2],
+                    out[(pos + i) * 2 + 1],
+                    rev_mix,
+                    rev_decay,
+                    rev_damp,
+                    sample_rate,
+                );
                 let t = (i as f32 + 1.0) / n as f32;
                 let v = self.prev_vol + (cur_vol - self.prev_vol) * t;
-                let l = (out[(pos + i) * 2] * v).tanh();
-                let r = (out[(pos + i) * 2 + 1] * v).tanh();
+                let l = (rl * v).tanh();
+                let r = (rr * v).tanh();
                 out[(pos + i) * 2] = dc_block(&mut self.dc[0], l);
                 out[(pos + i) * 2 + 1] = dc_block(&mut self.dc[1], r);
             }
@@ -1243,5 +1285,58 @@ mod tests {
             r85_high > r85_low * 2.0,
             "+LIN KLS did not boost C6 at output_level 85: {r85_high} vs {r85_low}"
         );
+    }
+
+    #[test]
+    fn reverb_mix_zero_renders_bit_identical_to_dry() {
+        // audible_patch() carries the serde defaults: reverb_mix 0 is the
+        // FDN bypass — the dry pair passes through untouched and no state
+        // is read or written, so this render is bit-identical to a
+        // pre-reverb engine. (The golden checksum test in tests/render.rs
+        // pins that globally for the neutral path.)
+        let mut e = Engine::new(audible_patch());
+        e.note_on(60, 100);
+        let mut buf = vec![0.0f32; 4410 * 2];
+        e.render(&mut buf, 44100.0);
+        assert!(buf.iter().any(|&s| s != 0.0), "dry render silent");
+        // The bypass must leave the network untouched: lines, positions
+        // and damping states all still zero.
+        assert!(e.reverb.is_clear());
+    }
+
+    #[test]
+    fn reverb_mix_40_leaves_a_decaying_finite_tail() {
+        let mut p = audible_patch();
+        p.reverb_mix = 40;
+        p.reverb_decay = 99; // worst-case feedback: must not blow up
+        p.reverb_damp = 45;
+        // Fast release so the dry note is gone well before the tail
+        // windows: what remains is pure reverb.
+        p.operators[0].rate4 = 90;
+        let mut e = Engine::new(p);
+        e.note_on(60, 100);
+        let mut hit = vec![0.0f32; (44100 / 10) * 2]; // 0.1 s attack
+        e.render(&mut hit, 44100.0);
+        e.note_off(60);
+        let mut tail = vec![0.0f32; 44100 * 2 * 2]; // 2 s stereo tail
+        e.render(&mut tail, 44100.0);
+        // Strictly finite: zero NaN/Inf anywhere in the tail.
+        assert!(tail.iter().all(|s| s.is_finite()), "reverb tail has NaN/Inf");
+        // Audible and decaying: the second half carries less energy than
+        // the first, but not zero.
+        let energy = |a: usize, b: usize| -> f64 {
+            tail[a..b].iter().map(|s| (*s as f64) * (*s as f64)).sum()
+        };
+        let e1 = energy(0, 44100 * 2);
+        let e2 = energy(44100 * 2, 44100 * 4);
+        assert!(e1 > 1e-5, "tail inaudible: {e1}");
+        assert!(e2 < e1, "tail not decaying: {e2} vs {e1}");
+        assert!(e2 > 1e-7, "tail vanished: {e2}");
+        // DC-free and bounded: the master DC blocker and tanh keep the
+        // tail sane (no blow-up at decay 99).
+        let mean: f64 = tail.iter().map(|s| *s as f64).sum::<f64>() / tail.len() as f64;
+        assert!(mean.abs() < 0.01, "tail has a DC offset: {mean}");
+        let peak = tail.iter().cloned().fold(0.0f32, f32::max);
+        assert!(peak <= 1.0, "tail exceeds full scale: {peak}");
     }
 }

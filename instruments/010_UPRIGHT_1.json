@@ -30,7 +30,8 @@
       "kls_left_depth": 0,
       "kls_right_depth": 0,
       "kls_left_curve": 0,
-      "kls_right_curve": 0
+      "kls_right_curve": 0,
+      "output_level": 99
     },
     {
       "freq_coarse": 3,
@@ -52,7 +53,8 @@
       "kls_left_depth": 0,
       "kls_right_depth": 0,
       "kls_left_curve": 0,
-      "kls_right_curve": 0
+      "kls_right_curve": 0,
+      "output_level": 99
     },
     {
       "freq_coarse": 2,
@@ -74,7 +76,8 @@
       "kls_left_depth": 0,
       "kls_right_depth": 0,
       "kls_left_curve": 0,
-      "kls_right_curve": 0
+      "kls_right_curve": 0,
+      "output_level": 99
     },
     {
       "freq_coarse": 4,
@@ -96,7 +99,8 @@
       "kls_left_depth": 0,
       "kls_right_depth": 0,
       "kls_left_curve": 0,
-      "kls_right_curve": 0
+      "kls_right_curve": 0,
+      "output_level": 99
     },
     {
       "freq_coarse": 2,
@@ -118,7 +122,8 @@
       "kls_left_depth": 0,
       "kls_right_depth": 0,
       "kls_left_curve": 0,
-      "kls_right_curve": 0
+      "kls_right_curve": 0,
+      "output_level": 99
     },
     {
       "freq_coarse": 7,
@@ -140,7 +145,12 @@
       "kls_left_depth": 0,
       "kls_right_depth": 0,
       "kls_left_curve": 0,
-      "kls_right_curve": 0
+      "kls_right_curve": 0,
+      "output_level": 99
     }
-  ]
+  ],
+  "osc_key_sync": true,
+  "reverb_mix": 26,
+  "reverb_decay": 55,
+  "reverb_damp": 45
 }

@@ -7,6 +7,7 @@
 
 pub mod algorithm;
 pub mod bank;
+pub mod fx;
 pub mod operator;
 pub mod patch;
 

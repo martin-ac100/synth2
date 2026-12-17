@@ -150,6 +150,9 @@ async fn api_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         "algorithm": patch.algorithm,
         "feedback": patch.feedback,
         "volume": patch.volume,
+        "reverb_mix": patch.reverb_mix,
+        "reverb_decay": patch.reverb_decay,
+        "reverb_damp": patch.reverb_damp,
         "lfo_speed": patch.lfo_speed,
         "lfo_delay": patch.lfo_delay,
         "lfo_amd": patch.lfo_amd,
@@ -178,6 +181,9 @@ struct PatchPatchRequest {
     lfo_pmd: Option<u8>,
     lfo_wave: Option<u8>,
     volume: Option<u8>,
+    reverb_mix: Option<u8>,
+    reverb_decay: Option<u8>,
+    reverb_damp: Option<u8>,
 }
 
 async fn api_patch(
@@ -212,6 +218,15 @@ async fn api_patch(
     }
     if let Some(v) = body.volume {
         patch.volume = v;
+    }
+    if let Some(v) = body.reverb_mix {
+        patch.reverb_mix = v;
+    }
+    if let Some(v) = body.reverb_decay {
+        patch.reverb_decay = v;
+    }
+    if let Some(v) = body.reverb_damp {
+        patch.reverb_damp = v;
     }
     patch.sanitize();
     eng.apply_patch(patch.clone());
