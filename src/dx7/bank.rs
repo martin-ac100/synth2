@@ -198,6 +198,7 @@ fn build_piano(s: &PianoSpec) -> Patch {
             lfo_pmd: s.pmd,
             lfo_wave: 4,
             volume: s.vol,
+            osc_key_sync: true,
             operators: [
                 // OP1 shimmer carrier: glassy top partial (OP2 drives it).
                 // Carriers never carry the KLS roll-off — they keep full
@@ -249,6 +250,7 @@ fn build_piano(s: &PianoSpec) -> Patch {
                 lfo_pmd: s.pmd,
                 lfo_wave: 4,
                 volume: s.vol,
+                osc_key_sync: true,
                 operators: [
                     // OP1 carrier: fundamental (or strike tone), two-stage
                     // knee at level2; no KLS roll-off on carriers. The warm
@@ -299,6 +301,7 @@ fn build_piano(s: &PianoSpec) -> Patch {
             lfo_pmd: s.pmd,
             lfo_wave: 4,
             volume: s.vol,
+            osc_key_sync: true,
             operators: [
                 // OP1 carrier: fundamental, two-stage knee; no carrier roll-off
                 OperatorPatch { rate_scaling: s.krs.saturating_add(1).min(7), ..op(1, 0, W_SINE, [s.att, s.dec, d2, rel], [75, 61, 0, 0], s.kvs) },
@@ -327,6 +330,7 @@ fn build_piano(s: &PianoSpec) -> Patch {
             lfo_pmd: s.pmd,
             lfo_wave: 4,
             volume: s.vol,
+            osc_key_sync: true,
             operators: [
                 // OP1 carrier: tine fundamental, two-stage knee; no carrier
                 // roll-off (the KLS belongs to the modulators only)
@@ -454,6 +458,7 @@ fn build_ep(s: &EpSpec) -> Patch {
                 lfo_pmd: s.pmd,
                 lfo_wave: 4,
                 volume: s.vol,
+                osc_key_sync: true,
                 operators: [
                     // OP1 shimmer carrier: glass partial (OP2 drives it)
                     op(4, 0, W_SINE, [s.att.saturating_add(10).min(99), s.dec.saturating_sub(10).max(12), d2.saturating_sub(6).max(8), rel.saturating_sub(4).max(10)], [if suitcase { 40 } else { 34 }, if suitcase { 33 } else { 27 }, 0, 0], 0),
@@ -486,6 +491,7 @@ fn build_ep(s: &EpSpec) -> Patch {
                 lfo_pmd: s.pmd,
                 lfo_wave: 4,
                 volume: s.vol,
+                osc_key_sync: true,
                 operators: [
                     // OP1 carrier: reed fundamental, two-stage knee; the square
                     // reed buzz comes from the OP2 feedback modulator
@@ -512,6 +518,7 @@ fn build_ep(s: &EpSpec) -> Patch {
                 lfo_pmd: s.pmd,
                 lfo_wave: 4,
                 volume: s.vol,
+                osc_key_sync: true,
                 operators: [
                     // OP1 carrier: clav fundamental, two-stage knee
                     OperatorPatch { rate_scaling: s.krs, ..op(1, 0, W_SINE, [s.att, s.dec, d2, rel], [77, 63, 0, 0], s.kvs) },
@@ -537,6 +544,7 @@ fn build_ep(s: &EpSpec) -> Patch {
                 lfo_pmd: s.pmd,
                 lfo_wave: 4,
                 volume: s.vol,
+                osc_key_sync: true,
                 operators: [
                     // OP1 carrier: quill fundamental, two-stage knee
                     OperatorPatch { rate_scaling: s.krs, ..op(1, 0, W_SINE, [s.att, s.dec, d2, rel], [78, 64, 0, 0], s.kvs) },
@@ -562,6 +570,7 @@ fn build_ep(s: &EpSpec) -> Patch {
                 lfo_pmd: s.pmd,
                 lfo_wave: 4,
                 volume: s.vol,
+                osc_key_sync: true,
                 operators: [
                     // OP1 carrier (UI 16's only carrier): two-stage knee
                     OperatorPatch { rate_scaling: s.krs, ..op(1, 0, W_SINE, [s.att, s.dec, d2, rel], [77, 63, 0, 0], s.kvs) },
@@ -670,6 +679,7 @@ fn build_organ(s: &OrganSpec) -> Patch {
                 lfo_pmd: s.pmd,
                 lfo_wave: 4,
                 volume: s.vol,
+                osc_key_sync: true,
                 operators: [
                     // 16' sub-octave
                     drawbar(0, 0, s.l16, s.kvs, 0, s),
@@ -701,6 +711,7 @@ fn build_organ(s: &OrganSpec) -> Patch {
                 lfo_pmd: s.pmd,
                 lfo_wave: 4,
                 volume: s.vol,
+                osc_key_sync: true,
                 operators: [
                     // OP1 carrier: 8' fundamental
                     drawbar(1, 0, s.l8.max(74), s.kvs, if leslie { 1 } else { 0 }, s),
@@ -732,6 +743,7 @@ fn build_organ(s: &OrganSpec) -> Patch {
                 lfo_pmd: s.pmd,
                 lfo_wave: 4,
                 volume: s.vol,
+                osc_key_sync: true,
                 operators: [
                     drawbar(0, 0, s.l16, s.kvs, 0, s),
                     drawbar(1, 0, s.l8, s.kvs, 0, s),
@@ -758,6 +770,7 @@ fn build_organ(s: &OrganSpec) -> Patch {
                 lfo_pmd: s.pmd,
                 lfo_wave: 4,
                 volume: s.vol,
+                osc_key_sync: true,
                 operators: [
                     op(0, 0, W_SQUARE, [s.att, 30, 30, s.rel], [s.l16, s.l16, s.l16, 0], s.kvs),
                     op(1, 0, W_SQUARE, [s.att, 30, 30, s.rel], [s.l8, s.l8, s.l8, 0], s.kvs),
@@ -861,6 +874,7 @@ fn build_string(s: &StringSpec) -> Patch {
                 lfo_pmd: s.pmd,
                 lfo_wave: 4,
                 volume: s.vol,
+                osc_key_sync: true,
                 operators: [
                     // OP1 carrier: the body
                     OperatorPatch { ams: if s.amd > 0 { 2 } else { 0 }, ..op(1, 0, W_SINE, [s.att, s.dec, d2, 30], [76, s.sus, s.sus.saturating_mul(7) / 10, 18], 2) },
@@ -891,6 +905,7 @@ fn build_string(s: &StringSpec) -> Patch {
                 lfo_pmd: s.pmd,
                 lfo_wave: 4,
                 volume: s.vol,
+                osc_key_sync: true,
                 operators: [
                     op(1, 0, W_SINE, [s.att, s.dec, d2, 30], [77, s.sus, s.sus.saturating_mul(7) / 10, 18], 2),
                     op(1, 0, W_SINE, [s.att, s.dec, d2, 30], [s.bright, s.bright.saturating_mul(6) / 10, s.bright.saturating_mul(4) / 10, 10], 0),
@@ -915,6 +930,7 @@ fn build_string(s: &StringSpec) -> Patch {
                 lfo_pmd: s.pmd,
                 lfo_wave: 4,
                 volume: s.vol,
+                osc_key_sync: true,
                 operators: [
                     op(1, 0, W_SINE, [s.att, s.dec, d2, 30], [76, s.sus, s.sus.saturating_mul(7) / 10, 18], 2),
                     op(1, 0, W_SINE, [s.att, s.dec, d2, 30], [s.bright, s.bright.saturating_mul(6) / 10, s.bright.saturating_mul(4) / 10, 10], 0),
@@ -941,6 +957,7 @@ fn build_string(s: &StringSpec) -> Patch {
                 lfo_pmd: s.pmd,
                 lfo_wave: 4,
                 volume: s.vol,
+                osc_key_sync: true,
                 operators: [
                     OperatorPatch { detune: dets[0], ..op(1, 0, W_SAW, [s.att, s.dec, d2, 30], [l[0], s.sus, s.sus.saturating_mul(7) / 10, 16], 2) },
                     OperatorPatch { detune: dets[1], ..op(1, 0, W_SAW, [s.att, s.dec, d2, 30], [l[1], s.sus, s.sus.saturating_mul(7) / 10, 16], 0) },
@@ -966,6 +983,7 @@ fn build_string(s: &StringSpec) -> Patch {
                 lfo_pmd: s.pmd,
                 lfo_wave: 4,
                 volume: s.vol,
+                osc_key_sync: true,
                 operators: [
                     // Hot carrier: the pluck must stay audible through the
                     // whole early window even with the very fast rate2.
@@ -992,6 +1010,7 @@ fn build_string(s: &StringSpec) -> Patch {
                 lfo_pmd: s.pmd,
                 lfo_wave: 4,
                 volume: s.vol,
+                osc_key_sync: true,
                 operators: [
                     OperatorPatch { ams: if s.amd > 0 { 2 } else { 0 }, ..op(1, 0, W_SINE, [s.att, s.dec, d2, 30], [77, s.sus, s.sus.saturating_mul(7) / 10, 18], 2) },
                     op(1, 0, W_SINE, [s.att, s.dec, d2, 30], [s.bright, s.bright.saturating_mul(6) / 10, s.bright.saturating_mul(4) / 10, 10], 0),
@@ -1099,6 +1118,7 @@ fn build_synth(s: &SynthSpec) -> Patch {
                 lfo_pmd: s.pmd,
                 lfo_wave: 4,
                 volume: s.vol,
+                osc_key_sync: true,
                 operators: [
                     op(1, 0, s.w, [s.att, s.dec, d2, s.rel], [78, s.sus, s.sus.saturating_mul(7) / 10, 20], s.kvs),
                     op(s.mc, s.mf, s.w, [s.att.saturating_add(2).min(99), s.dec.saturating_add(4).min(99), d2, s.rel.saturating_add(4).min(99)], [s.ml, 46, 28, 13], s.kvs.saturating_add(1).min(7)),
@@ -1130,6 +1150,7 @@ fn build_synth(s: &SynthSpec) -> Patch {
                 lfo_pmd: s.pmd,
                 lfo_wave: 4,
                 volume: s.vol,
+                osc_key_sync: true,
                 operators: [
                     voice(s.ratios[0], dets[0], levels[0], 5),
                     voice(s.ratios[1], dets[1], levels[1], 0),
@@ -1154,6 +1175,7 @@ fn build_synth(s: &SynthSpec) -> Patch {
                 lfo_pmd: s.pmd,
                 lfo_wave: 4,
                 volume: s.vol,
+                osc_key_sync: true,
                 operators: [
                     op(1, 0, s.w, [s.att, s.dec, d2, s.rel], [78, 62, 48, 29], 7),
                     op(s.mc, s.mf, s.w, [s.att.saturating_add(2).min(99), s.dec.saturating_add(4).min(99), d2.saturating_sub(2).max(14), s.rel.saturating_add(2).min(99)], [s.ml, 48, 34, 18], 6),
@@ -1182,6 +1204,7 @@ fn build_synth(s: &SynthSpec) -> Patch {
                 lfo_pmd: 0,
                 lfo_wave: 4,
                 volume: s.vol,
+                osc_key_sync: true,
                 operators: [
                     // OP1 carrier: strike tone, two-stage knee at level2
                     OperatorPatch { rate_scaling: 5, ams: if s.amd > 0 { 1 } else { 0 }, ..op(1, 0, W_SINE, [s.att, s.dec, d2.saturating_sub(10).max(16), s.rel], [76, 62, 0, 0], s.kvs) },
@@ -1213,6 +1236,7 @@ fn build_synth(s: &SynthSpec) -> Patch {
                 lfo_pmd: s.pmd,
                 lfo_wave: 4,
                 volume: s.vol,
+                osc_key_sync: true,
                 operators: [
                     op(1, 0, W_SINE, [s.att, 30, 25, 30], [74, s.sus, s.sus.saturating_mul(7) / 10, 26], 2),
                     // modulator: slower attack sweeps the pad open
@@ -1237,6 +1261,7 @@ fn build_synth(s: &SynthSpec) -> Patch {
                 lfo_pmd: s.pmd,
                 lfo_wave: 4,
                 volume: s.vol,
+                osc_key_sync: true,
                 operators: [
                     OperatorPatch { rate_scaling: 4, ..op(1, 0, W_SINE, [s.att, s.dec, d2, s.rel], [78, s.sus.saturating_mul(7) / 10, s.sus.saturating_mul(5) / 10, 0], 6) },
                     op(2, 0, W_SINE, [s.att.saturating_add(2).min(99), s.dec.saturating_add(4).min(99), d2.saturating_sub(2).max(14), s.rel.saturating_add(2).min(99)], [s.ml, s.sus.saturating_mul(6) / 10, s.sus.saturating_mul(4) / 10, 0], 7),

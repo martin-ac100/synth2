@@ -14,6 +14,7 @@ fn loud_patch() -> Patch {
         freq_fine: 0,
         detune: 0,
         waveform: 1,
+        output_level: 99,
         rate1: 90,
         rate2: 50,
         rate3: 50,
@@ -90,6 +91,7 @@ fn neutral_krs_kls_patch() -> Patch {
         freq_fine: 0,
         detune: 0,
         waveform: 1,
+        output_level: 99,
         rate1: 90,
         rate2: 50,
         rate3: 50,
@@ -112,14 +114,15 @@ fn neutral_krs_kls_patch() -> Patch {
 
 #[test]
 fn neutral_krs_kls_render_is_byte_identical() {
-    // Zero-timbre-drift guarantee: a patch with neutral (0) KRS/KLS must
-    // render bit-identically to the pre-KRS/KLS engine, so legacy saved
-    // patches and PRESETS are untouched. Golden checksums were captured
-    // from the engine before the KRS/KLS wiring landed (see the task's
-    // Pass 1); any drift in the neutral path fails here.
+    // Regression golden: a patch with neutral (0) KRS/KLS fields must
+    // render bit-stably, so any accidental drift in the neutral render
+    // path fails here. Checksums were re-captured after Engine Pass 1 —
+    // its intentional changes (feedback shift 9-, oscillator key sync,
+    // per-block volume/pitch interpolation, pitch-anchored pan) moved the
+    // neutral render; these hashes pin the post-Pass-1 baseline.
     let golden: [(u8, u64); 2] = [
-        (60, 0x900c1160fbcb3182),
-        (96, 0xb395e399a6e2a871),
+        (60, 0x1ae6bdc8c9c0a634),
+        (96, 0xcefea11c17756863),
     ];
     for (note, expected) in golden {
         let mut e = Engine::new(neutral_krs_kls_patch());

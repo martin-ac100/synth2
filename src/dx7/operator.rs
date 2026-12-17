@@ -117,8 +117,9 @@ pub fn scale_level(
 }
 
 /// Compute the per-operator output level (microsteps) for a given velocity
-/// (dexed render loop). The output level is the operator's dexed `output_level`
-/// (hardcoded 99 — the dexed default, matching the reference render) plus the
+/// (dexed render loop). The output level is the operator's patch
+/// `output_level` (0..=99; the engine passes `op.output_level`, so +KLS
+/// curves have headroom to boost even below full level) plus the
 /// KVS-scaled velocity contribution. `kls_offset` is the keyboard level
 /// scaling offset from [`scale_level`], added in the dexed order:
 /// `scaleoutlevel + kls` clamped to 127, shifted <<5, then velocity, then
@@ -387,20 +388,73 @@ impl OperatorState {
     }
 }
 
-/// Waveform lookup tables: 36 waveforms x 1024 samples.
+/// Waveform lookup tables: 36 waveforms x 1024 samples, plus band-limited
+/// octave mips for the three digital timbres.
 ///
 /// Waveform 0 is blank (silent). Waveform 1 is a pure sine — the only
 /// waveform the hardware DX7 uses. Waveforms 2..=32 are a deterministic
 /// harmonic-series extension (sine plus a few low harmonics) for FM
 /// experimentation. Waveforms 33..=35 are sharp digital timbres for the
 /// synth bank: 33 saw, 34 square, 35 pulse (25% duty) — all three are
-/// band-limited additive reconstructions, not time-domain comparators.
+/// band-limited additive reconstructions, not time-domain comparators, and
+/// they additionally carry six octave mip levels (32/16/8/4/2/1 harmonics)
+/// selected by [`WaveTables::sample_bandlimited`] so upper octaves never
+/// alias past Nyquist.
 pub struct WaveTables {
     tables: Vec<Vec<f32>>,
+    /// Band-limited mips for waveforms 33..=35: `[w - 33][level][sample]`.
+    /// Level `i` carries `MIP_HARMONICS[i + 1]` harmonics; the 32-harmonic
+    /// top level is the full-resolution table in `tables` (kept bit-identical
+    /// to the pre-mip engine).
+    mips: Vec<Vec<Vec<f32>>>,
     pub size: usize,
 }
 
 const WAVE_SIZE: usize = 1024;
+
+/// Harmonic counts of the band-limited mip levels, one per octave down: a
+/// level carrying `h` harmonics stays alias-free while the played frequency
+/// is at or below Nyquist / `h`. Level 0 (the full 32-harmonic table) lives
+/// in `tables`; levels 1..=5 are built by [`WaveTables::new`].
+const MIP_HARMONICS: [u32; 6] = [32, 16, 8, 4, 2, 1];
+
+/// Lanczos-windowed harmonic list for a digital timbre (33 saw, 34 square,
+/// 35 pulse 25%) truncated to `top` harmonics — the mip-level generator.
+/// The window sigma is `top + 1`, matching the full-resolution tables'
+/// window, so the harmonic taper has the same shape at every mip.
+fn digital_harmonics(w: u8, top: u32) -> Vec<(u32, f32)> {
+    let denom = top as f32 + 1.0;
+    match w {
+        // Square: odd harmonics only, at (1/k)·sinc(k/(top+1)).
+        34 => (1..=top)
+            .step_by(2)
+            .map(|k| {
+                let x = std::f32::consts::PI * k as f32 / denom;
+                (k, x.sin() / x / k as f32)
+            })
+            .collect(),
+        // Pulse, 25% duty: cosine series with the ideal pulse-train
+        // envelope sin(π·k·d)/k, windowed the same way.
+        35 => {
+            let duty = 0.25f32;
+            (1..=top)
+                .map(|k| {
+                    let kf = k as f32;
+                    let win_x = std::f32::consts::PI * kf / denom;
+                    let win = win_x.sin() / win_x;
+                    (k, (std::f32::consts::PI * kf * duty).sin() / kf * win)
+                })
+                .collect()
+        }
+        // Saw (and the fallback): all harmonics at (1/k)·sinc(k/(top+1)).
+        _ => (1..=top)
+            .map(|k| {
+                let x = std::f32::consts::PI * k as f32 / denom;
+                (k, x.sin() / x / k as f32)
+            })
+            .collect(),
+    }
+}
 
 impl WaveTables {
     pub fn new() -> Self {
@@ -408,17 +462,37 @@ impl WaveTables {
         for w in 0..=35u8 {
             tables.push(build_waveform(w));
         }
-        Self { tables, size: WAVE_SIZE }
+        // One mip table per octave-down level (16/8/4/2/1 harmonics) for
+        // each digital timbre, Lanczos-windowed and peak-normalized like
+        // the full-resolution tables.
+        let mips: Vec<Vec<Vec<f32>>> = (33..=35u8)
+            .map(|w| {
+                MIP_HARMONICS[1..]
+                    .iter()
+                    .map(|&top| {
+                        let harmonics = digital_harmonics(w, top);
+                        let mut table = vec![0.0f32; WAVE_SIZE];
+                        if w == 35 {
+                            synthesize_harmonics_cos(&mut table, &harmonics);
+                        } else {
+                            synthesize_harmonics(&mut table, &harmonics);
+                        }
+                        normalize_peak(&mut table);
+                        table
+                    })
+                    .collect()
+            })
+            .collect();
+        Self { tables, mips, size: WAVE_SIZE }
     }
 
-    /// Sample waveform `w` (0..=35) at phase `phase` (cycles).
-    ///
-    /// Truncation arithmetic instead of `fract`/`floor`: those are libm
-    /// calls in debug builds and this runs per sample per operator. The
-    /// float-to-int cast truncates toward zero in two instructions.
+    /// Linear-interpolated lookup over one waveform table (`size` entries,
+    /// phase in cycles). Truncation arithmetic instead of `fract`/`floor`:
+    /// those are libm calls in debug builds and this runs per sample per
+    /// operator. The float-to-int cast truncates toward zero in two
+    /// instructions.
     #[inline]
-    pub fn sample(&self, w: u8, phase: f32) -> f32 {
-        let w = w.min(35) as usize;
+    fn sample_table(&self, table: &[f32], phase: f32) -> f32 {
         let mut p = phase - (phase as i32) as f32;
         if p < 0.0 {
             p += 1.0;
@@ -427,7 +501,6 @@ impl WaveTables {
             // f32 rounding can push p (e.g. -1e-9 + 1.0) to exactly 1.0.
             p -= 1.0;
         }
-        let table = &self.tables[w];
         let idx = p * self.size as f32;
         // p is in [0, 1) so idx is in [0, size); clamp guards the rounding
         // edge where idx can land exactly on size.
@@ -435,6 +508,43 @@ impl WaveTables {
         let i1 = if i0 + 1 < self.size { i0 + 1 } else { 0 };
         let frac = idx - (idx as u32) as f32;
         table[i0] * (1.0 - frac) + table[i1] * frac
+    }
+
+    /// Sample waveform `w` (0..=35) at phase `phase` (cycles).
+    #[inline]
+    pub fn sample(&self, w: u8, phase: f32) -> f32 {
+        let w = w.min(35) as usize;
+        self.sample_table(&self.tables[w], phase)
+    }
+
+    /// Band-limited sample: waveforms 33..=35 select the octave mip level
+    /// whose harmonic content stays below Nyquist for `phase_inc` cycles
+    /// per sample (`phase_inc = freq / sample_rate`), so upper octaves
+    /// never alias past Nyquist. Waveforms 0..=32 delegate to [`sample`]
+    /// unchanged.
+    #[inline]
+    pub fn sample_bandlimited(&self, w: u8, phase: f32, phase_inc: f32) -> f32 {
+        if (33..=35).contains(&w) {
+            // Nyquist harmonic budget: the top harmonic h must satisfy
+            // h·freq <= sr/2, i.e. h <= 1 / (2·phase_inc). The 32-harmonic
+            // full table fits whenever the budget allows it (bit-identical
+            // to the pre-mip engine); otherwise take the smallest stored
+            // level (16/8/4/2/1) that fits. Above Nyquist/2 nothing fits
+            // and the 1-harmonic level is the least-bad choice.
+            let limit = 1.0 / (2.0 * phase_inc.max(1e-7));
+            if limit >= MIP_HARMONICS[0] as f32 {
+                return self.sample(w, phase);
+            }
+            let mut level = MIP_HARMONICS.len() - 2;
+            for (li, &h) in MIP_HARMONICS[1..].iter().enumerate() {
+                if limit >= h as f32 {
+                    level = li;
+                    break;
+                }
+            }
+            return self.sample_table(&self.mips[(w - 33) as usize][level], phase);
+        }
+        self.sample(w, phase)
     }
 }
 
@@ -1116,5 +1226,95 @@ mod tests {
         // Detune at A4: one unit ≈ +0.97 cents (pitch-dependent, DX7-like).
         let opd = OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 1, ..OperatorPatch::default() };
         assert!((operator_hz(69, &opd, 0.0) - 440.25).abs() < 0.1);
+    }
+
+    #[test]
+    fn bandlimited_saw_at_c7_stays_below_nyquist() {
+        // C7 saw at 44.1 kHz: the full 32-harmonic table puts harmonics
+        // 11..32 above Nyquist (22.05 kHz), where they fold back as
+        // inharmonic components — harmonic 11 at 23.0 kHz aliases to
+        // 21.1 kHz, harmonic 12 at 25.1 kHz to 19.0 kHz, and so on.
+        // sample_bandlimited picks the 8-harmonic mip for this phase
+        // increment (budget 1/(2·inc) ≈ 10.5 harmonics), whose top harmonic
+        // (8·f0 ≈ 16.7 kHz) sits under Nyquist, so the band above the mip
+        // cutoff stays clean.
+        let wt = WaveTables::new();
+        let sr = 44100.0f32;
+        let f0 = Patch::note_hz(96); // C7 ≈ 2093 Hz
+        let inc = f0 / sr;
+        let n = 4096;
+        let mut sig_bl = vec![0.0f32; n];
+        let mut sig_full = vec![0.0f32; n];
+        let mut phase = 0.0f32;
+        for i in 0..n {
+            sig_bl[i] = wt.sample_bandlimited(33, phase, inc);
+            sig_full[i] = wt.sample(33, phase);
+            phase += inc;
+            if phase >= 1.0 {
+                phase -= 1.0;
+            }
+        }
+        // Hann-window both renders before measuring: the rectangular
+        // window's 1/f skirt from the fundamental alone contributes ~2.5%
+        // across this band (194.5 non-coherent cycles in the window) and
+        // swamps the mip's near-zero leak — the raw comparison would
+        // measure windowing, not aliasing.
+        let win: Vec<f32> = (0..n)
+            .map(|i| {
+                0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32 / (n - 1) as f32).cos())
+            })
+            .collect();
+        let w_bl: Vec<f32> = sig_bl.iter().zip(&win).map(|(s, w)| s * w).collect();
+        let w_full: Vec<f32> = sig_full.iter().zip(&win).map(|(s, w)| s * w).collect();
+
+        // Goertzel amplitude at frequency f (≈ the tone's amplitude for a
+        // pure resonant tone over a long window). Standard recursion
+        // s[n] = x[n] + c·s[n-1] - s[n-2] with c = 2·cos(w): the
+        // characteristic roots sit on the unit circle, so the state stays
+        // bounded. (The sign-flipped variant has real roots off the unit
+        // circle and explodes to ±inf — that overflow once showed up here.)
+        let amp = |sig: &[f32], f: f32| {
+            let w = 2.0 * std::f32::consts::PI * f / sr;
+            let c = 2.0 * w.cos();
+            let (mut s1, mut s2) = (0.0f32, 0.0f32);
+            for &x in sig {
+                let s = x + c * s1 - s2;
+                s2 = s1;
+                s1 = s;
+            }
+            ((s1 * s1 + s2 * s2 - c * s1 * s2).max(0.0)).sqrt() * 2.0 / sig.len() as f32
+        };
+        // Hann's coherent gain is 0.5: double the result to read true
+        // amplitudes (consistent for fundamental and band sums alike).
+        let fund_bl = amp(&w_bl, f0) * 2.0;
+        let fund_full = amp(&w_full, f0) * 2.0;
+        assert!(fund_bl > 0.25 && fund_full > 0.25, "fundamental missing: {} / {}", fund_bl, fund_full);
+        // Total amplitude in the band above the mip cutoff (harmonic 10 ≈
+        // 20.9 kHz up to Nyquist): the band-limited render has nothing
+        // there; the single-table lookup carries the real harmonic 10 plus
+        // the aliased harmonic 11 folding into 21.1 kHz.
+        let band = |sig: &[f32]| -> f32 {
+            let mut e = 0.0f32;
+            let mut f = 10.0 * f0;
+            while f < sr / 2.0 {
+                e += amp(sig, f);
+                f += 10.0;
+            }
+            e
+        };
+        let bl_high = band(&w_bl) * 2.0;
+        let full_high = band(&w_full) * 2.0;
+        assert!(
+            bl_high < 0.02 * fund_bl,
+            "band-limited C7 saw leaks above the mip cutoff: {bl_high} vs fundamental {fund_bl}"
+        );
+        assert!(
+            full_high > 3.0 * bl_high,
+            "single-table C7 saw should leak far more: {full_high} vs {bl_high}"
+        );
+        assert!(
+            full_high > 0.05 * fund_full,
+            "single-table leak too small to be meaningful: {full_high}"
+        );
     }
 }

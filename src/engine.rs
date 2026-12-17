@@ -8,6 +8,7 @@
 //! Carriers are summed and scaled (`0.35 / sqrt(carrier_count)` per-voice
 //! normalization for headroom), then the master volume taper is applied.
 
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::dx7::algorithm::{Algorithm, ALGORITHMS};
@@ -52,6 +53,11 @@ pub struct Voice {
     pub fb_buf: [f32; 2],
     /// Previous per-block AMD factor (interpolated per sample in the loop).
     pub prev_amp_mod: [f32; 6],
+    /// Previous per-block pitch factor (bend + LFO). The factor is
+    /// linearly interpolated from this value to the block's target across
+    /// the block, so bends and wheel sweeps glide instead of stepping at
+    /// the 689 Hz block edges.
+    pub prev_pitch_factor: f32,
     /// True while the sustain pedal holds this voice (key released, envelope
     /// parked in the sustain stage until the pedal lifts).
     pub sustained: bool,
@@ -82,6 +88,7 @@ impl Voice {
             algorithm: ALGORITHMS[0],
             fb_buf: [0.0, 0.0],
             prev_amp_mod: [1.0; 6],
+            prev_pitch_factor: 1.0,
             sustained: false,
             carrier_count: 2,
             active: false,
@@ -100,6 +107,18 @@ impl Voice {
         // AMD factors are per-note state: a recycled voice must not ramp
         // from the previous note's final AMD gain over its first block.
         self.prev_amp_mod = [1.0; 6];
+        // Pitch-factor ramp starts neutral: the block interpolates from
+        // here to the bend/LFO target, never from a stolen voice's last.
+        self.prev_pitch_factor = 1.0;
+        // Oscillator key sync: every note-on restarts the operators from
+        // phase 0 with a clean output, so consecutive attacks are identical
+        // transients (opt out per patch with osc_key_sync = false).
+        if patch.osc_key_sync {
+            for op in self.ops.iter_mut() {
+                op.phase = 0.0;
+                op.out = 0.0;
+            }
+        }
         self.started_at = tick;
         self.active = true;
         self.key_held = true;
@@ -117,7 +136,7 @@ impl Voice {
                 op.kls_left_curve,
                 op.kls_right_curve,
             );
-            let outlevel = compute_outlevel(99, self.velocity, op.velocity, kls);
+            let outlevel = compute_outlevel(op.output_level, self.velocity, op.velocity, kls);
             let krs = scale_rate(self.note, op.rate_scaling);
             self.envs[i].init(
                 [op.rate1, op.rate2, op.rate3, op.rate4],
@@ -175,7 +194,7 @@ impl Voice {
                 op.kls_left_curve,
                 op.kls_right_curve,
             );
-            let outlevel = compute_outlevel(99, self.velocity, op.velocity, kls);
+            let outlevel = compute_outlevel(op.output_level, self.velocity, op.velocity, kls);
             let krs = scale_rate(self.note, op.rate_scaling);
             self.envs[i].update(
                 [op.rate1, op.rate2, op.rate3, op.rate4],
@@ -215,7 +234,9 @@ impl Voice {
         if n == 0 {
             return;
         }
-        let patch = self.patch.clone();
+        // Borrow, never clone: the patch is immutable for the whole block
+        // and the audio thread must not touch refcounts it does not own.
+        let patch = &self.patch;
         let alg = self.algorithm;
         let mut fb_buf = self.fb_buf;
         let dt = 1.0 / sample_rate;
@@ -277,22 +298,24 @@ impl Voice {
         // 6-carrier algorithms, so scale by 1/sqrt(carriers) with headroom.
         let norm = 0.35 / (self.carrier_count.max(1) as f32).sqrt();
 
-        // Bend + LFO pitch modulation are constant within a block, so the
-        // whole per-sample frequency chain collapses into a precomputed
-        // increment: freq_inc (per note/patch) x pitch_factor (per block).
+        // Bend + LFO pitch modulation: the block's target factor is computed
+        // once, then linearly interpolated from the previous block's factor
+        // across the block, so bend and wheel glides never step at the
+        // 689 Hz block edges.
         let bend_cents = self.bend * 100.0;
-        let pitch_factor = 2.0f32.powf((bend_cents + pmd_cents) / 1200.0);
-        let mut inc = [0.0f32; 6];
-        for i in 0..6 {
-            inc[i] = self.freq_inc[i] * pitch_factor;
-        }
+        let cur_pf = 2.0f32.powf((bend_cents + pmd_cents) / 1200.0);
+        let mut pf = self.prev_pitch_factor;
+        let pf_delta = (cur_pf - pf) / n as f32;
+        self.prev_pitch_factor = cur_pf;
 
         for s in 0..n {
-            // Gain + AMD interpolation: both advance once per sample.
+            // Gain + AMD + pitch-factor interpolation: all advance once per
+            // sample.
             for i in 0..6 {
                 op_gains[i] += dgains[i];
                 amp_mod[i] += damp_mod[i];
             }
+            pf += pf_delta;
 
             let mut carrier_sum = 0.0f32;
             for &op_idx in alg.order.iter() {
@@ -311,29 +334,36 @@ impl Voice {
                 // operator's last two outputs (one-sample delayed, averaged),
                 // with a 1:2:4... attenuation per feedback level.
                 if alg.fb_dst as usize == i && patch.feedback > 0 {
-                    let fb_shift = 8 - patch.feedback.min(7) as u32;
+                    // dexed's attenuation: 9 - feedback (one step deeper
+                    // than the old 8 - feedback, which folded chaotically
+                    // at fb 6..7 on hot operators).
+                    let fb_shift = 9 - patch.feedback.min(7) as u32;
                     let scaled_fb = (fb_buf[0] + fb_buf[1]) / (1u32 << (fb_shift + 1)) as f32;
                     fm += scaled_fb * FM_DEPTH;
                     // One-sample shift: buffer now holds [src[t-1]].
                     fb_buf[0] = fb_buf[1];
                 }
 
-                // Advance the oscillator phase with the precomputed increment
-                // (kept in [0, 1) to avoid f32 precision loss over long tails).
+                // Advance the oscillator phase with the per-sample
+                // increment (freq_inc x interpolated pitch factor; kept in
+                // [0, 1) to avoid f32 precision loss over long tails).
+                let inc_s = self.freq_inc[i] * pf;
                 let st = &mut self.ops[i];
-                st.phase += inc[i];
+                st.phase += inc_s;
                 if st.phase >= 1.0 {
                     // Truncate instead of `%= 1.0` (fmod is a libm call in
                     // debug builds); inc can exceed 1.0 for high ratios.
                     st.phase -= st.phase as i32 as f32;
                 }
 
-                // Waveform: interpolated table lookup for every waveform.
-                // Table 1 is the pure sine; linear interpolation over 1024
-                // entries is transparent (~-90 dB THD) and far cheaper than
-                // a per-sample sin().
+                // Waveform: interpolated table lookup. Waveforms 33..=35
+                // select a band-limited octave mip so upper octaves never
+                // alias past Nyquist; everything else is the classic
+                // interpolated table (table 1 is the pure sine; linear
+                // interpolation over 1024 entries is transparent,
+                // ~-90 dB THD, and far cheaper than a per-sample sin()).
                 let mod_phase = st.phase + fm;
-                let wave = wt.sample(op.waveform, mod_phase);
+                let wave = wt.sample_bandlimited(op.waveform, mod_phase, inc_s);
 
                 let out_v = wave * op_gains[i] * amp_mod[i];
                 self.ops[i].out = out_v;
@@ -364,6 +394,13 @@ pub struct Engine {
     /// Shared patch slot: the TUI thread writes a new Arc; the engine clones
     /// it on note-on and on master-volume reads.
     shared_patch: Arc<Mutex<Arc<Patch>>>,
+    /// Master volume mirror for the audio thread: `set_patch` stores the
+    /// patch volume here so `Engine::render` never locks `shared_patch`.
+    master_volume: AtomicU8,
+    /// Previous block's master-volume taper: the volume is linearly
+    /// interpolated from this value to the current one across each
+    /// 64-sample block, so volume drags glide instead of stepping.
+    prev_vol: f32,
     /// Sample rate of the current render (used at note-on for envelope scaling).
     sample_rate: f32,
     /// Per-block scratch owned by the engine (no allocation per callback).
@@ -380,11 +417,19 @@ pub struct Engine {
     mod_wheel: f32,
 }
 
-/// Stereo voice-spread offset (±15%), applied alternately per voice slot so
-/// polyphonic pads do not collapse to a mono image.
-const PAN_SPREAD: f32 = 0.15;
+/// Stereo voice-spread depth: notes four octaves below/above C4 sit at
+/// ±0.22, everything between glides linearly — a pitch-anchored image
+/// instead of the old alternating L/R voice slots.
+const PAN_DEPTH: f32 = 0.22;
 /// DC blocker pole (~10 Hz corner at 44.1 kHz).
 const DC_POLE: f32 = 0.99858;
+
+/// Master-volume taper: 0 = silent, 99 = full; squared for an
+/// audio-friendly (perceptual) law.
+fn volume_taper(volume: u8) -> f32 {
+    let v = volume.min(99) as f32 / 99.0;
+    v * v
+}
 
 /// 1-pole DC blocker over a `[x_prev, y_prev]` state pair:
 /// `y = x - x_prev + DC_POLE * y_prev`.
@@ -398,12 +443,15 @@ fn dc_block(state: &mut [f32; 2], x: f32) -> f32 {
 impl Engine {
     /// Create an engine with the given starting patch.
     pub fn new(patch: Patch) -> Self {
+        let vol = patch.volume.min(99);
         let shared = Arc::new(Mutex::new(Arc::new(patch)));
         Self {
             voices: (0..POLYPHONY).map(|_| Voice::new()).collect(),
             wave_tables: WaveTables::new(),
             tick: 0,
             shared_patch: shared,
+            master_volume: AtomicU8::new(vol),
+            prev_vol: volume_taper(vol),
             sample_rate: 44100.0,
             scratch: Vec::new(),
             dc: [[0.0; 2]; 2],
@@ -416,6 +464,9 @@ impl Engine {
     /// they finish; new notes and master volume use the new patch.
     pub fn set_patch(&self, patch: Patch) {
         let p = Arc::new(patch);
+        // Mirror the master volume for the audio thread: render reads the
+        // atomic and never touches the shared-patch mutex.
+        self.master_volume.store(p.volume.min(99), Ordering::Relaxed);
         *self.shared_patch.lock().unwrap() = p.clone();
     }
 
@@ -589,14 +640,10 @@ impl Engine {
         if frames == 0 {
             return;
         }
-        // Master volume from the shared patch (one lock per render block).
-        // Standard taper: volume 0 = silent, 99 = full; squared for an
-        // audio-friendly (perceptual) law.
-        let vol = {
-            let p = self.shared_patch.lock().unwrap();
-            let v = p.volume.min(99) as f32 / 99.0;
-            v * v
-        };
+        // Master volume from the atomic mirror (no lock on the audio
+        // thread), linearly ramped across each block from the previous
+        // block's value so volume drags glide instead of stepping.
+        let cur_vol = volume_taper(self.master_volume.load(Ordering::Relaxed));
         for s in out.iter_mut() {
             *s = 0.0;
         }
@@ -627,9 +674,10 @@ impl Engine {
                 {
                     v.active = false;
                 }
-                // Subtle stereo spread: alternate voices slightly left/right
-                // so polyphonic pads keep a width instead of mono collapse.
-                let pan = if vi % 2 == 0 { PAN_SPREAD } else { -PAN_SPREAD };
+                // Subtle pitch-anchored stereo spread: low notes sit left,
+                // high notes right, so chords keep a natural width instead
+                // of the old alternating L/R voice slots.
+                let pan = ((v.note as f32 - 60.0) / 48.0).clamp(-1.0, 1.0) * PAN_DEPTH;
                 for i in 0..n {
                     out[(pos + i) * 2] += scratch[i] * (1.0 - pan);
                     out[(pos + i) * 2 + 1] += scratch[i] * (1.0 + pan);
@@ -640,11 +688,14 @@ impl Engine {
             // instead of hard-clipping) and high-feedback self-modulation
             // drifts the output off zero otherwise.
             for i in 0..n {
-                let l = (out[(pos + i) * 2] * vol).tanh();
-                let r = (out[(pos + i) * 2 + 1] * vol).tanh();
+                let t = (i as f32 + 1.0) / n as f32;
+                let v = self.prev_vol + (cur_vol - self.prev_vol) * t;
+                let l = (out[(pos + i) * 2] * v).tanh();
+                let r = (out[(pos + i) * 2 + 1] * v).tanh();
                 out[(pos + i) * 2] = dc_block(&mut self.dc[0], l);
                 out[(pos + i) * 2 + 1] = dc_block(&mut self.dc[1], r);
             }
+            self.prev_vol = cur_vol;
             pos += n;
         }
     }
@@ -665,6 +716,7 @@ mod tests {
             freq_fine: 0,
             detune: 0,
             waveform: 1,
+            output_level: 99,
             rate1: 90,
             rate2: 50,
             rate3: 50,
@@ -996,6 +1048,7 @@ mod tests {
             freq_fine: 0,
             detune: 0,
             waveform: 1,
+            output_level: 99,
             rate1: 90,
             rate2: 50,
             rate3: 50,
@@ -1081,5 +1134,114 @@ mod tests {
             .iter()
             .fold(0usize, |m, v| m.max(v.active as usize));
         assert_eq!(max_active, 0, "voice should have been recycled");
+    }
+
+    #[test]
+    fn osc_key_sync_gives_identical_consecutive_attacks() {
+        // Key sync on (the default): a restrike must render bit-identically
+        // to the first attack — the oscillators restart from phase 0 on
+        // every note-on. The 2 s tail lets the release complete, the voice
+        // recycle and the DC blocker decay back to exactly zero, so the
+        // second attack starts from the same engine state as the first.
+        let rate = 44100.0;
+        let mut tail = vec![0.0f32; (rate as usize) * 2 * 2];
+        let mut e = Engine::new(audible_patch());
+        e.note_on(60, 100);
+        let mut buf1 = vec![0.0f32; 4410 * 2];
+        e.render(&mut buf1, rate);
+        e.note_off(60);
+        e.render(&mut tail, rate);
+        e.note_on(60, 100); // restrike the same voice
+        let mut buf2 = vec![0.0f32; 4410 * 2];
+        e.render(&mut buf2, rate);
+        assert_eq!(buf1, buf2, "osc_key_sync: consecutive attacks differ");
+
+        // Key sync off: the oscillators free-run across the restrike — the
+        // second attack starts mid-waveform from the carried-over phases
+        // and differs from the first.
+        let mut p = audible_patch();
+        p.osc_key_sync = false;
+        let mut e2 = Engine::new(p);
+        e2.note_on(60, 100);
+        let mut b1 = vec![0.0f32; 4410 * 2];
+        e2.render(&mut b1, rate);
+        e2.note_off(60);
+        e2.render(&mut tail, rate);
+        e2.note_on(60, 100);
+        let mut b2 = vec![0.0f32; 4410 * 2];
+        e2.render(&mut b2, rate);
+        assert_ne!(b1, b2, "osc_key_sync off should free-run the phases");
+    }
+
+    #[test]
+    fn output_level_below_full_lets_plus_lin_kls_boost_high_notes() {
+        // +LIN KLS above the C4 hinge (breakpoint 43, depth 50 -> +32 level
+        // units at C6) only does something when the operator has headroom
+        // below the 127 ceiling. At output_level 99 the outlevel is already
+        // clamped at 127: the curve boosts nothing. At output_level 85 the
+        // C6 outlevel climbs 113 -> 127 (+448 microsteps -> 2^1.75 ≈ 3.4x
+        // gain), so the high note is measurably louder relative to its own
+        // low note than the clamped case.
+        let mut p = Patch::default();
+        p.algorithm = 15; // UI 16: OP1 is the only carrier
+        p.feedback = 0;
+        p.volume = 80;
+        // Silence every operator except the carrier so the level ratio is
+        // measured in isolation.
+        for op in p.operators.iter_mut().skip(1) {
+            op.level1 = 0;
+            op.level2 = 0;
+            op.level3 = 0;
+            op.level4 = 0;
+        }
+        p.operators[0].freq_coarse = 1;
+        p.operators[0].rate1 = 90;
+        p.operators[0].rate2 = 50;
+        p.operators[0].rate3 = 50;
+        p.operators[0].rate4 = 50;
+        // Flat sustain (L1 = L2 = L3): the envelope parks at the attack
+        // target, so the C6/C4 gain ratio is the constant outlevel offset
+        // (2^(448/256) ≈ 3.4x) across the whole measurement window.
+        p.operators[0].level1 = 89;
+        p.operators[0].level2 = 89;
+        p.operators[0].level3 = 89;
+        p.operators[0].level4 = 0;
+        p.operators[0].kls_breakpoint = 43;
+        p.operators[0].kls_right_depth = 50;
+        p.operators[0].kls_right_curve = 3; // +LIN
+
+        let rate = 44100.0;
+        // RMS over the 0.1..0.5 s window, both channels in energy (the
+        // pitch-anchored pan differs per note; total energy does not).
+        let rms_at = |output_level: u8, note: u8| {
+            let mut q = p.clone();
+            q.operators[0].output_level = output_level;
+            let mut e = Engine::new(q);
+            e.note_on(note, 100);
+            let mut buf = vec![0.0f32; (rate as usize) / 2 * 2]; // 0.5 s
+            e.render(&mut buf, rate);
+            let a = ((0.1 * rate) as usize) * 2;
+            let sum: f64 = buf[a..]
+                .chunks_exact(2)
+                .map(|c| (c[0] as f64) * (c[0] as f64) + (c[1] as f64) * (c[1] as f64))
+                .sum();
+            (sum / (buf[a..].len() / 2) as f64).sqrt() as f32
+        };
+
+        let r99_low = rms_at(99, 60);
+        let r99_high = rms_at(99, 84);
+        let r85_low = rms_at(85, 60);
+        let r85_high = rms_at(85, 84);
+        assert!(r85_low > 0.01 && r99_low > 0.01, "test premise: renders silent");
+        // At full output level the +LIN curve is clamped: no boost.
+        assert!(
+            (r99_high / r99_low - 1.0).abs() < 0.05,
+            "output_level 99 should not boost C6: {r99_high} vs {r99_low}"
+        );
+        // Below full level the same curve lifts the high note ~3.4x.
+        assert!(
+            r85_high > r85_low * 2.0,
+            "+LIN KLS did not boost C6 at output_level 85: {r85_high} vs {r85_low}"
+        );
     }
 }
