@@ -9,13 +9,27 @@ to ringing notes.
 
 ## Features
 
-- DX7-style FM synthesis: 32 algorithms, 6 operators, envelope + LFO, 128-instrument factory bank (`instruments/`)
-- Live editing of operators, LFO, algorithm, feedback and volume via keyboard, mouse or browser
-- Browser GUI (embedded HTML/CSS/JS) with a piano keyboard, knobs and transport controls
-- Terminal UI (ratatui) with full keyboard/mouse control
-- MIDI input over midir (hardware ports plus an optional virtual `synth2` port on Unix), including note on/off, pitch bend, all-notes-off and program change → preset
-- Audio output via cpal / ALSA (PipeWire through pipewire-alsa), 44.1 kHz stereo with a 512-frame buffer (~11.6 ms output latency, tunable with `--buffer N`; 256 frames ≈ 5.8 ms verified glitch-free); the render callback runs at real-time priority (cpal `realtime` feature) so playback stays glitch-free under desktop load
-- Offline render modes: full chord-progression WAV render, single-note WAV render, preset export to JSON
+- DX7-style FM synthesis: 32 algorithms, 6 operators, envelope + LFO, feedback
+- 128-instrument factory bank (`instruments/`, five groups: piano, e.piano,
+  organ, strings, synth) with keyboard level/rate scaling (KLS/KRS); tonal
+  voices keep every active carrier on an integer ratio — unison width comes
+  from `detune`, and a QA test enforces it (`tonal_carriers_use_harmonic_ratios`)
+- Studio browser GUI (embedded HTML/CSS/JS): SVG algorithm diagram, operator
+  strip with mute/solo/copy/paste, draggable ADSR envelope editor, 20-field
+  operator inspector, bend/mod wheels, sustain toggle and a C3–B4 keyboard
+  with velocity by strike height
+- Terminal UI (ratatui): operator list with level sparklines, envelope graph,
+  algorithm matrix, LFO panel, bank browser and full keyboard/mouse control
+- MIDI input over midir (hardware ports plus an optional virtual `synth2`
+  port on Unix), including note on/off, pitch bend, all-notes-off and program
+  change → preset
+- Audio output via cpal / ALSA (PipeWire through pipewire-alsa), 44.1 kHz
+  stereo with a 512-frame buffer (~11.6 ms output latency, tunable with
+  `--buffer N`; 256 frames ≈ 5.8 ms verified glitch-free); the render callback
+  runs at real-time priority (cpal `realtime` feature) so playback stays
+  glitch-free under desktop load
+- Offline render modes: full chord-progression WAV render, single-note WAV
+  render, preset export to JSON, bank export to one JSON file per instrument
 
 ## Architecture
 
@@ -23,14 +37,14 @@ to ringing notes.
 ┌──────────────┐                                          ┌──────────────────┐
 │  synth2-tui  │ ◄------------------------------------►   │  synth2-server   │
 └──────────────┘                                          │                  │
-                          HTTP · 127.0.0.1:7777           │  ┌──────────────┐│
+                           HTTP · 127.0.0.1:7777           │  ┌──────────────┐│
 ┌──────────────┐                                          │  │ DX7 engine   ││
 │ browser GUI  │ ◄------------------------------------►   │  ├──────────────┤│
 │ (web/)       │                                          │  │ MIDI input   ││
 └──────────────┘                                          │  ├──────────────┤│
-                                                          │  │ audio out    ││
-                                                          │  └──────────────┘│
-                                                          └──────────────────┘
+                                                           │  │ audio out    ││
+                                                           │  └──────────────┘│
+                                                           └──────────────────┘
 ```
 
 The server owns all state and effects: the FM engine, MIDI connections and
@@ -44,7 +58,8 @@ patch and guarantees both clients stay in sync.
 
 - Rust toolchain (edition 2024)
 - Linux with ALSA / PipeWire audio output (via pipewire-alsa)
-- Optional: a MIDI input device (a virtual port is created automatically on Unix if none is found)
+- Optional: a MIDI input device (a virtual port is created automatically on
+  Unix if none is found)
 
 ## Build
 
@@ -61,12 +76,15 @@ cargo run --bin synth2-server -- --preset 0
 ```
 
 starts the backend (engine + MIDI + audio + HTTP API + GUI). The server prints
-the GUI URL; open http://127.0.0.1:7777/ in a browser. `--host` and `--port`
-(defaults `127.0.0.1:7777`) can be changed, the starting patch can come
-from `--patch FILE.json` instead of `--preset N` (index 0..=127), and
-`--buffer N` sets the output buffer in frames (default 512 ≈ 11.6 ms
-latency; lower is more responsive but needs more render headroom — the
-server falls back to larger periods automatically if the device rejects one).
+the GUI URL; open http://127.0.0.1:7777/ in a browser. Flags:
+
+- `--host` / `--port` — bind address (defaults `127.0.0.1:7777`)
+- `--preset N` — starting bank index (0..=127), or `--patch FILE.json`
+- `--bank DIR` — instrument bank directory (default `instruments/`; falls back
+  to the embedded factory bank when the directory is missing or empty)
+- `--buffer N` — output buffer in frames (default 512 ≈ 11.6 ms latency; lower
+  is more responsive but needs more render headroom — the server falls back to
+  larger periods automatically if the device rejects one)
 
 ### TUI
 
@@ -92,10 +110,13 @@ synth2-server --render-note NOTE [--velocity V] [--seconds N] [--note-off T] [--
 
 # Export the built-in presets to JSON
 synth2-server --export-presets [OUT.json]
+
+# Export the 128-instrument factory bank, one JSON file per instrument
+synth2-server --export-bank [DIR]        # default DIR: instruments
 ```
 
-`--render` defaults to 4.0 s; `--render-note` defaults to note 60, velocity 100,
-2.5 s total and 1.0 s note-off, with output file `note<NOTE>.wav`;
+`--render` defaults to 4.0 s; `--render-note` defaults to note 60, velocity
+100, 2.5 s total and 1.0 s note-off, with output file `note<NOTE>.wav`;
 `--export-presets` defaults to `presets.json`.
 
 ## Controls
@@ -103,36 +124,51 @@ synth2-server --export-presets [OUT.json]
 ### TUI client
 
 - Keys:
-  - `q` — quit
+  - `q` — quit; `!` — panic (all notes off)
   - `1`–`6` — select operator 1–6 (resets `lfo_mode`)
-  - `Tab` / `Shift+Tab` / `BackTab` — cycle the selected field (backwards on Shift/BackTab)
+  - `Tab` / `Shift+Tab` / `BackTab` — cycle the selected field (backwards on
+    Shift/BackTab)
   - `←`/`→` — adjust ±1; `↑`/`↓` — adjust ±5
+  - `e` / `t` — jump to the envelope fields (Rate 1 ⇄ Level 1) / Freq Coarse
   - `[`/`]` — previous / next algorithm (0..=31)
   - `f`/`F` — feedback −1 / +1 (0..=7)
   - `l` — toggle LFO edit mode (arrows then adjust LFO fields)
   - `+`/`=` and `-` — volume +5 / −5 (0..=99)
-  - `,` / `.` — previous / next built-in preset
-  - `s` — save prompt; `o` — load prompt (type name, Enter to confirm, Esc to cancel)
-  - `r` — audition C4 (250 ms)
+  - `,` / `.` — previous / next bank instrument; `g` / `G` — previous / next
+    group
+  - `Shift+B` — bank browser prompt (type to filter, Enter to load)
+  - `z x c v b n m` — audition row: play C4, D4, E4, F4, G4, A4, B4
+  - `Space` — toggle sustain; `r` — audition C4 (250 ms)
+  - `Shift+C` / `Shift+V` — copy / paste the selected operator's patch
+  - `Shift+M` — mute / unmute the selected operator
+  - `Shift+N` — rename prompt; `s` — save prompt; `o` — load prompt
+    (type name, Enter to confirm, Esc to cancel)
   - `Esc` — exit LFO edit mode / ready
 - Mouse:
-  - Left-click on an operator row / field row (in the edit or LFO panels) selects it
+  - Left-click on an operator row / field row (in the edit or LFO panels)
+    selects it
   - Drag left/right adjusts the selected value (Shift = ×5 step)
   - Scroll wheel up/down adjusts the selected value (Shift = ×5 step)
 
 ### Web GUI
 
-- Piano keyboard: computer-keyboard mapping over 2 octaves (C4–B5, 60..83). Keys:
-  `a=C4, w=C#4, s=D4, e=D#4, d=E4, f=F4, t=F#4, g=G4, y=G#4, h=A4, u=A#4, j=B4, k=C5`;
-  **Shift** plays the same key one octave up. The on-screen white/black keys are
-  clickable/draggable too.
-- Drag/wheel on the knob adjusts the selected field; arrow keys (←→ ±1, ↑↓ ±5)
-  and `Tab` cycle the selected field.
-- Buttons: prev/next operator, prev/next field, prev/next algorithm, volume −/+,
-  LFO toggle, preset prev/next, audition (Enter), all notes off.
-- `l` — toggle LFO edit mode; `Enter` — audition.
-- Save/load modal opened via the Save / Load buttons; typing a name + Enter saves
-  `patches/<name>.json` or loads it.
+- Piano keyboard (C3–B4 window): QWERTY playback rows — white `Z S X D C V G B
+  H N J M`, black `Q 2 W 3 E R 5 T 6 Y`; `Oct −` / `Oct +` shift the window.
+  On-screen keys are clickable/draggable and click velocity follows the strike
+  height on the key.
+- `Space` — sustain toggle; `Enter` — audition; `,` / `.` — previous / next
+  instrument; `[` / `]` — previous / next group; `Esc` — close popovers.
+- Operator strip: click a card to select it; `M` / `S` / copy / paste buttons
+  per operator (levels are stashed and restored on unmute).
+- Envelope panel: drag the four ADSR points — horizontal = rate, vertical =
+  level; readout under the graph.
+- Inspector: 20 operator fields in four sections (oscillator & pitch, envelope
+  rates & levels, dynamics & LFO sensitivity, keyboard level scaling), plus
+  an "All 6 operators" view.
+- Bottom dock: bend (spring-loaded) and mod wheels, sustain button, octave
+  shift; group chips and a preset dropdown filter the 128-instrument bank.
+- Drag/wheel on a knob or slider adjusts it; arrow keys (←→ ±1, ↑↓ ±5) and
+  `Tab` cycle the selected field.
 
 ## HTTP API
 
@@ -144,38 +180,45 @@ synth2-server --export-presets [OUT.json]
 | GET    | `/api/state`      | Full state snapshot (patch, voices, events, presets…) |
 | GET    | `/api/status`     | Compact status payload                      |
 | POST   | `/api/patch`      | Apply a partial patch (name/algorithm/feedback/volume/LFO…) |
-| POST   | `/api/operator`    | Set one operator field (op 0..=5, field 0..=13) |
-| POST   | `/api/lfo`         | Set one LFO field (field 0..=4)             |
-| POST   | `/api/preset`     | Load built-in preset by index               |
+| POST   | `/api/operator`   | Set one operator field (op 0..=5, field 0..=19 or name) |
+| POST   | `/api/lfo`        | Set one LFO field (field 0..=4)             |
+| POST   | `/api/preset`     | Load built-in bank instrument by index      |
 | POST   | `/api/note`       | Note on/off (`on` defaults to true)         |
 | POST   | `/api/audition`   | Play a 250 ms C4 audition note              |
 | POST   | `/api/all-notes-off` | All notes off                           |
+| POST   | `/api/sustain`    | Sustain pedal (CC 64) down/up               |
+| POST   | `/api/mod-wheel`  | Mod wheel position (0..=1)                  |
+| POST   | `/api/bend`       | Pitch bend (semitones, −2..=+2)             |
 | POST   | `/api/save`       | Persist current patch to `patches/<name>.json` |
 | POST   | `/api/load`       | Load a patch from `patches/<name>.json`     |
-| GET    | `/api/presets`    | List built-in presets (index + name)        |
+| GET    | `/api/presets`    | List built-in bank instruments (index + name) |
+| GET    | `/api/bank`       | Full bank listing (grouped)                 |
+| GET    | `/api/patches`    | List saved user patches in `patches/`       |
 
 ## Screenshots
 
 ![Browser GUI](docs/screenshots/web-gui.png)
 
-*Browser GUI*
+*Studio browser GUI — algorithm diagram, operator strip, draggable ADSR and
+the C3–B4 keyboard (GRAND 1, UI 5)*
 
 ![TUI client](docs/screenshots/tui.png)
 
-*TUI client*
+*TUI client — operator list, 20-field editor, algorithm matrix and envelope
+graph*
 
 ## Project layout
 
 ```
 src/
   lib.rs          # library root
-  dx7/            # FM engine: algorithm.rs, operator.rs, patch.rs
+  dx7/            # FM engine: algorithm.rs, operator.rs, patch.rs, bank.rs
   audio.rs        # cpal/ALSA audio output
   midi.rs         # midir MIDI input + parser
   engine.rs       # synthesis engine (voices, envelopes, output mix)
   server.rs       # HTTP routes + GUI assets (embedded)
   client.rs       # HTTP client used by the TUI
-  edit.rs         # field/LFO editing helpers
+  edit.rs         # field/LFO editing helpers (OP_FIELDS, ranges)
   wav.rs          # WAV I/O (offline render)
   tui.rs          # ratatui UI
   bin/
@@ -185,15 +228,20 @@ web/
   index.html      # browser GUI markup (embedded)
   style.css       # GUI styles (embedded)
   app.js          # GUI logic (embedded)
+instruments/      # exported factory bank (one JSON file per instrument)
+patches/          # user-saved patches
 ```
 
 ## Development
 
 ```sh
-cargo test
+cargo test --workspace
 ```
 
-runs unit and integration tests ( engine, dx7, MIDI parser, server handlers,
-offline render, TUI logic). Audio and MIDI are verified live against the real
-system rather than in CI — run the server with your own audio device and MIDI
-input to confirm them.
+runs the 126 unit and integration tests (engine, dx7 bank QA suite, MIDI
+parser, server handlers, offline render, TUI logic, virtual MIDI port). The
+bank QA suite guards the sound design: decay polarity and two-stage sustain,
+audible top register under KLS, active feedback operators and the harmonic-
+ratio rule for tonal carriers. Audio and MIDI are verified live against the
+real system rather than in CI — run the server with your own audio device and
+MIDI input to confirm them.
