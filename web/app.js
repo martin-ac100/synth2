@@ -664,10 +664,16 @@ function buildEnvSvg() {
         const k = i - 1;
         envDragState.rates[k] = clamp(Math.round(((sx - ENV.L) / (ENV.R - ENV.L)) * 99), 0, 99);
         envDragState.levels[k] = clamp(Math.round(((ENV.B - sy) / (ENV.B - ENV.T)) * 99), 0, 99);
-        // rAF-throttled POSTs keep the audio stream glitch-free.
-        queueSet(`op:${state.selOp}:rate${i}`, () => postOperator(state.selOp, 3 + k, envDragState.rates[k]));
-        queueSet(`op:${state.selOp}:level${i}`, () => postOperator(state.selOp, 7 + k, envDragState.levels[k]));
-        renderEnv(currentPatch());
+        // rAF-throttled POSTs keep the audio stream glitch-free. Snapshot
+        // the values now: pointerup nulls envDragState, and a queued
+        // closure may not flush until after that.
+        const rate = envDragState.rates[k];
+        const level = envDragState.levels[k];
+        queueSet(`op:${state.selOp}:rate${i}`, () => postOperator(state.selOp, 3 + k, rate));
+        queueSet(`op:${state.selOp}:level${i}`, () => postOperator(state.selOp, 7 + k, level));
+        // renderEnv expects the full state snapshot (it reads s.patch);
+        // passing the bare patch would make it bail and freeze the drag.
+        renderEnv(state.last);
       };
       const up = () => {
         envDragState = null;
@@ -902,12 +908,15 @@ function buildMatrix() {
       let input;
       if (f === 13) {
         input = document.createElement("select");
-        for (const w of WAVE_NAMES) {
+        // Option values must be the numeric waveform index (0..=35): the
+        // change handler posts Number(input.value), and renderMatrix syncs
+        // the select by assigning the numeric index to .value.
+        WAVE_NAMES.forEach((w, idx) => {
           const opt = document.createElement("option");
-          opt.value = String(w);
-          opt.textContent = `${w}`;
+          opt.value = String(idx);
+          opt.textContent = `${idx} · ${w}`;
           input.appendChild(opt);
-        }
+        });
         input.addEventListener("change", () => {
           touch(`op:${i}:13`);
           postOperator(i, 13, Number(input.value)).catch(console.error);
@@ -1148,6 +1157,10 @@ function shiftOctave(delta) {
 /* 2-octave keyboard: 14 white + 10 black keys over [kbdBase, kbdBase+23]. */
 const WHITE_OFFSETS = [0, 2, 4, 5, 7, 9, 11, 12, 14, 16, 17, 19, 21, 23];
 const BLACK_OFFSETS = [1, 3, 6, 8, 10, 13, 15, 18, 20, 22];
+/* White-key boundary each black key sits on: E–F and B–C have no black key
+ * between them, so the boundary index skips (C# after white 0, D# after
+ * white 1, F# after white 3, ...). */
+const BLACK_POS = [1, 2, 4, 5, 6, 8, 9, 11, 12, 13];
 
 function buildKeyboard() {
   const kb = $("keyboard");
@@ -1175,7 +1188,7 @@ function buildKeyboard() {
     key.className = "key black";
     key.tabIndex = 0;
     key.dataset.note = String(note);
-    key.style.left = `${((wi + 1) / WHITE_OFFSETS.length) * 100}%`;
+    key.style.left = `${(BLACK_POS[wi] / WHITE_OFFSETS.length) * 100}%`;
     layer.appendChild(key);
   });
   kb.appendChild(layer);
@@ -1449,13 +1462,17 @@ function wireTransport() {
   title.addEventListener("blur", commitTitle);
 
   // Master volume + feedback sliders (shared bindParamControl ergonomics).
+  // The readout spans ride the badge channel so they track drag, wheel and
+  // double-click reset live (the 250 ms poll only refreshes them when idle).
   bindParamControl($("volume"), null, {
     key: "patch:volume", lo: 0, hi: 99, def: INIT_PATCH.volume,
+    badge: $("volume-val"), fmt: String,
     get: () => currentPatch()?.volume ?? INIT_PATCH.volume,
     set: (v) => postPatch({ volume: v }),
   });
   bindParamControl($("feedback"), null, {
     key: "patch:feedback", lo: 0, hi: 7, def: INIT_PATCH.feedback,
+    badge: $("feedback-val"), fmt: String,
     get: () => currentPatch()?.feedback ?? INIT_PATCH.feedback,
     set: (v) => postPatch({ feedback: v }),
   });
@@ -1492,7 +1509,7 @@ function setTab(which) {
   $("tab-matrix").classList.toggle("active", which === "matrix");
   $("insp-op").hidden = which !== "op";
   $("insp-matrix").hidden = which !== "matrix";
-  if (which === "matrix" && state.last) renderMatrix(state.last);
+  if (which === "matrix" && state.last?.patch) renderMatrix(state.last.patch);
 }
 
 /* ── render + init ──────────────────────────────────────────────────────── */
