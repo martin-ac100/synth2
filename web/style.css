@@ -133,6 +133,19 @@ body { display: flex; justify-content: center; padding: 12px; }
   max-width: 210px;
   cursor: pointer;
 }
+.preset-search {
+  width: 108px;
+  font-size: 11px;
+  font-family: var(--mono);
+  color: var(--text);
+  background: var(--input-bg);
+  border: 1px solid var(--panel-edge);
+  border-radius: 6px;
+  padding: 7px 8px;
+  outline: none;
+}
+.preset-search::placeholder { color: var(--text-dim); }
+.preset-search:focus { border-color: var(--cyan); box-shadow: 0 0 0 2px rgba(34,211,238,0.15); }
 
 .patch-actions { display: flex; gap: 5px; }
 .patch-actions button {
@@ -226,6 +239,26 @@ body { display: flex; justify-content: center; padding: 12px; }
 .fb-control { display: flex; align-items: center; gap: 6px; font-size: 10px; font-weight: 700; color: var(--text-dim); margin-left: auto; }
 .fb-control input[type="range"] { width: 80px; accent-color: var(--amber); }
 .fb-control span { color: var(--amber); width: 10px; }
+
+/* Oscillator key-sync toggle (alg panel head). */
+.sync-toggle {
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 1.5px;
+  font-family: var(--mono);
+  color: var(--text-dim);
+  background: var(--input-bg);
+  border: 1px solid var(--panel-edge);
+  border-radius: 999px;
+  padding: 4px 10px;
+  cursor: pointer;
+}
+.sync-toggle:hover { color: var(--text); border-color: var(--slate); }
+.sync-toggle.on {
+  background: var(--green);
+  border-color: var(--green);
+  color: #0c1017;
+}
 
 #alg-svg { width: 100%; height: auto; display: block; background: #12141d; border-radius: 8px; }
 
@@ -592,8 +625,9 @@ body { display: flex; justify-content: center; padding: 12px; }
 }
 .key.black {
   position: absolute;
-  top: 5px;
-  width: 3.4%;
+  top: 0;
+  /* ~62% of a white key's width (white key ≈ 100/14 ≈ 7.1%). */
+  width: 4.4%;
   height: 56%;
   transform: translateX(-50%);
   background: linear-gradient(180deg, #2a2f3e, #14161f);
@@ -602,6 +636,18 @@ body { display: flex; justify-content: center; padding: 12px; }
   z-index: 2;
   box-shadow: 0 3px 5px rgba(0,0,0,0.5);
 }
+/* Black keys are positioned inside an overlay that exactly matches the
+ * keyboard's content box (inside the 5px padding), so their percentage
+ * offsets line up with the white-key boundaries at any width. */
+.black-layer {
+  position: absolute;
+  left: 5px;
+  right: 5px;
+  top: 5px;
+  bottom: 0;
+  pointer-events: none;
+}
+.black-layer .key { pointer-events: auto; }
 .key.active {
   background: var(--amber);
   box-shadow: inset 0 -3px 4px rgba(0,0,0,0.3), 0 0 10px rgba(251,191,36,0.5);

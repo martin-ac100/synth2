@@ -19,6 +19,7 @@ const OP_FIELDS = [
   ["Velocity", 0, 7], ["Ams · LFO", 0, 3], ["Waveform", 0, 35],
   ["Rate Scaling", 0, 7], ["KLS Break", 0, 99], ["KLS L Depth", 0, 99], ["KLS R Depth", 0, 99],
   ["KLS L Curve", 0, 3], ["KLS R Curve", 0, 3],
+  ["Output Level", 0, 99], ["Fixed Freq", 0, 10000],
 ];
 const OP_KEYS = [
   "freq_coarse", "freq_fine", "detune",
@@ -27,6 +28,7 @@ const OP_KEYS = [
   "velocity", "ams", "waveform",
   "rate_scaling",
   "kls_breakpoint", "kls_left_depth", "kls_right_depth", "kls_left_curve", "kls_right_curve",
+  "output_level", "fixed_freq_hz",
 ];
 const WAVE_NAMES = ["blank", "sine"];
 for (let h = 2; h <= 32; h++) WAVE_NAMES.push(`sine+${h}`);
@@ -74,19 +76,27 @@ const INIT_OP = {
   velocity: 0, ams: 0, waveform: 1, rate_scaling: 0,
   kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0,
   kls_left_curve: 0, kls_right_curve: 0,
+  output_level: 99, fixed_freq_hz: 0,
 };
-const INIT_PATCH = { feedback: 3, volume: 75, lfo_speed: 30, lfo_delay: 0, lfo_amd: 0, lfo_pmd: 0, lfo_wave: 4 };
+const INIT_PATCH = {
+  feedback: 3, volume: 75, lfo_speed: 30, lfo_delay: 0, lfo_amd: 0, lfo_pmd: 0, lfo_wave: 4,
+  reverb_mix: 0, reverb_decay: 55, reverb_damp: 45, chorus_mix: 0, osc_key_sync: true,
+};
 
-/* QWERTY playback rows (offsets from the keyboard window base note).
- * White row: Z S X D C V G B H N J M · black row: Q 2 W 3 E R 5 T 6 Y 7 U. */
-const KB_WHITE = { z: 0, s: 2, x: 4, d: 5, c: 7, v: 9, g: 11, b: 12, h: 14, n: 16, j: 17, m: 19 };
-const KB_BLACK = { q: 1, "2": 3, w: 6, "3": 8, e: 10, r: 13, "5": 15, t: 18, "6": 20, y: 22 };
+/* Layout-independent QWERTY playback row (e.code -> semitones above the
+ * keyboard window base): A W S E D F T G Y H U J K = C C# D D# E F F# G G#
+ * A A# B C. Z / X shift the window an octave down / up. */
+const KEY_NOTE_CODES = {
+  KeyA: 0, KeyW: 1, KeyS: 2, KeyE: 3, KeyD: 4, KeyF: 5, KeyT: 6,
+  KeyG: 7, KeyY: 8, KeyH: 9, KeyU: 10, KeyJ: 11, KeyK: 12,
+};
 
 /* ── state ──────────────────────────────────────────────────────────────── */
 const state = {
   last: null,
   selOp: 0,
   group: null,          // group filter for the preset dropdown (null = ALL)
+  query: "",            // free-text bank search (case-insensitive substring)
   presetsKey: "",       // cache so the <select> only rebuilds when the list changes
   pressedKeys: new Set(),
   kbdBase: 48,          // C3; Oct ± shifts by 12
@@ -298,6 +308,37 @@ function renderLfo(s) {
   }
 }
 
+/* ── master FX rack (reverb + chorus, POST /api/patch) ───────────────────── */
+const fxControls = [];
+
+function buildFxPanel() {
+  const host = $("fx-sliders");
+  const defs = [
+    { key: "reverb_mix", label: "Reverb Mix", def: INIT_PATCH.reverb_mix },
+    { key: "reverb_decay", label: "Reverb Decay", def: INIT_PATCH.reverb_decay },
+    { key: "reverb_damp", label: "Reverb Damp", def: INIT_PATCH.reverb_damp },
+    { key: "chorus_mix", label: "Chorus Mix", def: INIT_PATCH.chorus_mix },
+  ];
+  for (const d of defs) {
+    const p = paramRow(d.label, 0, 99);
+    host.appendChild(p.row);
+    const c = {
+      key: `patch:${d.key}`,
+      range: p.range, num: p.num, badge: p.badge,
+      get: () => currentPatch()?.[d.key] ?? d.def,
+    };
+    bindParamControl(p.range, p.num, {
+      key: c.key, lo: 0, hi: 99, def: d.def, get: c.get,
+      set: (v) => postPatch({ [d.key]: v }),
+    });
+    fxControls.push(c);
+  }
+}
+
+function renderFx() {
+  for (const c of fxControls) syncParam(c);
+}
+
 /* ── algorithm SVG diagram ──────────────────────────────────────────────── */
 let algSig = "";
 
@@ -308,6 +349,14 @@ function renderAlg(s) {
   if (!isFresh("patch:feedback")) {
     $("feedback").value = p?.feedback ?? INIT_PATCH.feedback;
     $("feedback-val").textContent = String(p?.feedback ?? INIT_PATCH.feedback);
+  }
+  // Oscillator key-sync toggle (optimistic: a fresh local toggle is not
+  // snapped back by the poll).
+  const ks = $("key-sync");
+  if (!isFresh("patch:osc_key_sync")) {
+    const on = p?.osc_key_sync ?? INIT_PATCH.osc_key_sync;
+    ks.classList.toggle("on", on);
+    ks.setAttribute("aria-pressed", String(on));
   }
 
   const sig = `${alg}|${state.selOp}|${state.mute.map((m) => (m ? 1 : 0)).join("")}`;
@@ -442,7 +491,7 @@ function renderOpStrip(s) {
 
   let sig = `${alg}|${state.selOp}|${state.solo}`;
   p.operators.forEach((op, i) => {
-    sig += `|${op.freq_coarse},${op.freq_fine},${op.waveform},${op.level1},${op.level2},${op.level3},${op.level4},${state.mute[i] ? 1 : 0}`;
+    sig += `|${op.freq_coarse},${op.freq_fine},${op.waveform},${op.level1},${op.level2},${op.level3},${op.level4},${op.fixed_freq_hz ?? 0},${state.mute[i] ? 1 : 0}`;
   });
   if (sig === stripSig) return;
   stripSig = sig;
@@ -465,7 +514,11 @@ function renderOpStrip(s) {
       + (i === fbSrc ? `<span class="fb-badge" title="Feedback source">↺</span>` : "");
     const freq = document.createElement("div");
     freq.className = "op-freq";
-    freq.textContent = `×${opRatio(op).toFixed(2)}`;
+    // Fixed-frequency operators (hammer thumps etc.) show their absolute
+    // Hz; ratio-mode operators show the keyed multiplier.
+    const fixedHz = op.fixed_freq_hz ?? 0;
+    freq.textContent = fixedHz > 0 ? `${Math.round(fixedHz)} Hz` : `×${opRatio(op).toFixed(2)}`;
+    if (fixedHz > 0) freq.title = "fixed frequency — ignores the keyed note";
     const wave = document.createElement("div");
     wave.className = "op-wave";
     wave.textContent = WAVE_NAMES[op.waveform] ?? "?";
@@ -550,7 +603,11 @@ function toggleSolo(i) {
 function copyOp() {
   const p = currentPatch();
   if (!p) return;
-  state.copied = OP_KEYS.map((k) => p.operators[state.selOp][k]);
+  // Fixed frequency must stay integral: /api/operator takes an i32 value.
+  state.copied = OP_KEYS.map((k) => {
+    const v = p.operators[state.selOp][k];
+    return k === "fixed_freq_hz" ? Math.round(v ?? 0) : v;
+  });
   flash(`OP${state.selOp + 1} copied`);
 }
 function pasteOp() {
@@ -727,11 +784,16 @@ function buildInspector() {
     return p;
   };
 
-  /* Card 1 — Oscillator & Pitch */
-  const c1 = card("Oscillator & Pitch");
+  /* Card 1 — Oscillator, Pitch & Output */
+  const c1 = card("Oscillator · Pitch · Output");
   addOpParam(c1, "Freq Coarse", 0);
   addOpParam(c1, "Freq Fine", 1);
   addOpParam(c1, "Detune", 2);
+  addOpParam(c1, "Output Level", 20);
+  addOpParam(c1, "Fixed Freq", 21, {
+    badge: true, badgeClass: "kls-note",
+    fmt: (v) => (v <= 0 ? "ratio" : `${v} Hz`),
+  });
   {
     const row = document.createElement("div");
     row.className = "param-row";
@@ -815,7 +877,7 @@ function renderInspector(s) {
 }
 
 /* ── 6-operator matrix view ─────────────────────────────────────────────── */
-const MATRIX_ROWS = [0, 1, 13, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]; // field indices
+const MATRIX_ROWS = [0, 1, 13, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 20]; // field indices
 
 function buildMatrix() {
   const host = $("insp-matrix");
@@ -916,13 +978,18 @@ function renderGroups(s) {
 
 function filteredPresets(s) {
   if (!s || !s.presets) return [];
-  return state.group == null ? s.presets : s.presets.filter((p) => p.group === state.group);
+  let list = state.group == null ? s.presets : s.presets.filter((p) => p.group === state.group);
+  if (state.query) {
+    const q = state.query.toLowerCase();
+    list = list.filter((p) => p.name.toLowerCase().includes(q));
+  }
+  return list;
 }
 
 function renderPresetSelect(s) {
   const sel = $("preset-select");
   const list = filteredPresets(s);
-  const key = `${state.group ?? "all"}|${list.map((p) => p.index + ":" + p.name).join("|")}`;
+  const key = `${state.group ?? "all"}|${state.query}|${list.map((p) => p.index + ":" + p.name).join("|")}`;
   if (key !== state.presetsKey) {
     state.presetsKey = key;
     sel.innerHTML = "";
@@ -932,12 +999,18 @@ function renderPresetSelect(s) {
       opt.textContent = `${String(p.index + 1).padStart(3, " ")} · ${p.name}`;
       sel.appendChild(opt);
     }
+    if (!list.length) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "no match";
+      sel.appendChild(opt);
+    }
   }
   if (s.preset_index != null && list.some((p) => p.index === s.preset_index)) {
     sel.value = String(s.preset_index);
-  } else {
-    sel.value = "";
   }
+  // Otherwise leave whatever the options show (the current patch may simply
+  // not be in the filtered list — e.g. while a search is active).
 }
 
 function cyclePreset(dir) {
@@ -979,14 +1052,18 @@ function renderTopbar(s) {
     $("volume-val").textContent = String(p?.volume ?? INIT_PATCH.volume);
   }
 
-  // Telemetry pills.
+  // Telemetry pills: voices, MIDI event LED, audio device / sample rate.
   const voices = s.voices ?? 0;
   $("pill-voices").textContent = `${voices} voice${voices === 1 ? "" : "s"}`;
   const eventActive = s.last_at != null && Date.now() / 1000 - s.last_at < 2;
   const pillEvent = $("pill-event");
   pillEvent.textContent = Date.now() < flashUntil && flashMsg ? flashMsg : (s.last_event || "○ ready");
   pillEvent.classList.toggle("on", Boolean(eventActive) || (Date.now() < flashUntil && Boolean(flashMsg)));
-  $("pill-device").textContent = s.device || "no audio";
+  const pillDevice = $("pill-device");
+  const device = s.device || "";
+  const hz = /(\d+(?:\.\d+)?)\s*Hz/i.exec(device)?.[1];
+  pillDevice.textContent = hz ? `${(Number(hz) / 1000).toFixed(1)} kHz` : "no audio";
+  pillDevice.title = device || "audio device unavailable";
   $("panic").classList.toggle("hot", voices > 0);
 }
 
@@ -1088,6 +1165,10 @@ function buildKeyboard() {
     key.appendChild(label);
     kb.appendChild(key);
   });
+  // Black keys live in an overlay matching the content box so their
+  // percentage offsets align with the white-key gaps exactly.
+  const layer = document.createElement("div");
+  layer.className = "black-layer";
   BLACK_OFFSETS.forEach((off, wi) => {
     const note = base + off;
     const key = document.createElement("div");
@@ -1095,8 +1176,9 @@ function buildKeyboard() {
     key.tabIndex = 0;
     key.dataset.note = String(note);
     key.style.left = `${((wi + 1) / WHITE_OFFSETS.length) * 100}%`;
-    kb.appendChild(key);
+    layer.appendChild(key);
   });
+  kb.appendChild(layer);
 }
 
 let pointerNote = null;
@@ -1179,36 +1261,76 @@ document.addEventListener("visibilitychange", () => {
   if (document.hidden) releaseHeldKeys();
 });
 
-/* ── global QWERTY listener ─────────────────────────────────────────────── */
+/* Panic: release every locally held note, cancel everything ringing on the
+ * server and clear stuck key highlights. */
+function panic() {
+  releaseHeldKeys();
+  api("/api/all-notes-off").catch(() => {});
+  flash("panic: all notes off");
+}
+
+/* ── global hotkeys (layout-independent, e.code based) ───────────────────── */
 function typingInField(e) {
   const t = e.target;
   return Boolean(t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable));
 }
 
+/* Escape layering: clear/blur the bank search first, then dismiss any open
+ * modal/popover, otherwise panic (kill stuck notes + highlights). */
+function handleEscape() {
+  const search = $("preset-search");
+  if (document.activeElement === search) {
+    search.value = "";
+    state.query = "";
+    search.blur();
+    render();
+    return;
+  }
+  if (! $("modal-backdrop").hidden || ! $("load-popover").hidden) {
+    closeModal();
+    closeLoadPopover();
+    return;
+  }
+  panic();
+}
+
 function keyAction(e) {
   if (typingInField(e)) return;
-  if (e.repeat) return; // key-repeat guard
-  const k = e.key.toLowerCase();
-
+  // Never steal browser/OS chords (Ctrl/Meta/Alt held).
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
   if (e.type === "keydown") {
-    if (k === " ") { e.preventDefault(); toggleSustain(); return; }
-    if (k === "enter") { e.preventDefault(); api("/api/audition").catch(console.error); return; }
-    if (k === "escape") { closeLoadPopover(); closeModal(); return; }
-    if (k === ",") { cyclePreset(-1); return; }
-    if (k === ".") { cyclePreset(1); return; }
-    if (k === "[") { cycleGroup(-1); return; }
-    if (k === "]") { cycleGroup(1); return; }
-    const off = KB_WHITE[k] ?? KB_BLACK[k];
+    if (e.repeat) return; // key-repeat guard
+    const code = e.code;
+    // Digit row: jump straight to an operator.
+    if (code >= "Digit1" && code <= "Digit6") {
+      e.preventDefault();
+      state.selOp = Number(code.slice(5)) - 1;
+      render();
+      return;
+    }
+    switch (code) {
+      case "Space": e.preventDefault(); toggleSustain(); return;
+      case "Enter": e.preventDefault(); api("/api/audition").catch(console.error); return;
+      case "BracketLeft": e.preventDefault(); if (e.shiftKey) cycleGroup(-1); else cyclePreset(-1); return;
+      case "BracketRight": e.preventDefault(); if (e.shiftKey) cycleGroup(1); else cyclePreset(1); return;
+      case "Slash": e.preventDefault(); $("preset-search").focus(); return;
+      case "KeyZ": e.preventDefault(); shiftOctave(-12); return;
+      case "KeyX": e.preventDefault(); shiftOctave(12); return;
+      case "Escape": handleEscape(); return;
+      default: break;
+    }
+    // Chromatic playback row: A W S E D F T G Y H U J K = C .. C.
+    const off = KEY_NOTE_CODES[code];
     if (off == null) return;
     e.preventDefault();
     const note = state.kbdBase + off;
-    kbLatched[k] = note;
+    kbLatched[code] = note;
     noteOn(note, 100);
     setActiveNote(note, true);
   } else {
-    const note = kbLatched[k];
+    const note = kbLatched[e.code];
     if (note == null) return;
-    delete kbLatched[k];
+    delete kbLatched[e.code];
     noteOff(note);
     setActiveNote(note, false);
   }
@@ -1281,9 +1403,35 @@ function wireTransport() {
   $("save").addEventListener("click", openModal);
   $("load").addEventListener("click", openLoadPopover);
   $("audition").addEventListener("click", () => api("/api/audition").catch(console.error));
-  $("panic").addEventListener("click", () => {
-    releaseHeldKeys();
-    api("/api/all-notes-off").catch(console.error);
+  $("panic").addEventListener("click", panic);
+
+  // Bank search: every keystroke rebuilds the <select> (group + substring).
+  const search = $("preset-search");
+  search.addEventListener("input", () => {
+    state.query = search.value.trim();
+    render();
+  });
+  // Escape inside the search clears and blurs it (the global handler never
+  // sees it: typingInField() owns the key while the input is focused).
+  search.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      search.value = "";
+      state.query = "";
+      search.blur();
+      render();
+    }
+  });
+
+  // Oscillator key-sync toggle.
+  $("key-sync").addEventListener("click", () => {
+    const p = currentPatch();
+    const next = !(p?.osc_key_sync ?? INIT_PATCH.osc_key_sync);
+    touch("patch:osc_key_sync");
+    $("key-sync").classList.toggle("on", next);
+    $("key-sync").setAttribute("aria-pressed", String(next));
+    postPatch({ osc_key_sync: next }).catch(console.error);
   });
 
   // Patch title: Enter or blur renames.
@@ -1354,6 +1502,7 @@ function render() {
   renderTopbar(s);
   renderAlg(s);
   renderLfo(s);
+  renderFx();
   renderOpStrip(s);
   renderEnv(s);
   renderInspector(s);
@@ -1361,6 +1510,7 @@ function render() {
 
 async function main() {
   buildLfoPanel();
+  buildFxPanel();
   buildEnvSvg();
   buildInspector();
   buildMatrix();

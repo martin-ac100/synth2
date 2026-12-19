@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark">
+<link rel="icon" href="data:,">
 <title>SYNTH2 · DX7 Studio</title>
 <link rel="stylesheet" href="/style.css">
 </head>
@@ -19,16 +20,19 @@
     <div class="group-pills" id="group-bar" role="tablist" aria-label="Instrument group"></div>
 
     <div class="bank-nav">
-      <button id="preset-prev" title="Previous instrument (,)" aria-label="Previous instrument">◀</button>
+      <input id="preset-search" class="preset-search" type="text" spellcheck="false"
+             autocomplete="off" placeholder="search" aria-label="Search patches"
+             title="Filter the bank by name ( / ) — Esc clears">
+      <button id="preset-prev" title="Previous instrument ( [ )" aria-label="Previous instrument">◀</button>
       <select id="preset-select" aria-label="Jump to instrument" title="Jump to instrument"></select>
-      <button id="preset-next" title="Next instrument (.)" aria-label="Next instrument">▶</button>
+      <button id="preset-next" title="Next instrument ( ] )" aria-label="Next instrument">▶</button>
     </div>
 
     <div class="patch-actions">
       <button id="save" title="Save patch to patches/">SAVE</button>
       <button id="load" title="Load a saved patch">LOAD</button>
       <button id="audition" class="accent-green" title="Audition note (Enter)">AUDITION</button>
-      <button id="panic" class="accent-red" title="All notes off (!)">PANIC</button>
+      <button id="panic" class="accent-red" title="All notes off (Esc)">PANIC</button>
     </div>
 
     <div class="master-vol">
@@ -52,10 +56,12 @@
         <div class="panel-head">
           <span class="panel-title">ALGORITHM</span>
           <span class="alg-stepper">
-            <button id="alg-prev" title="Algorithm − 1 ([)" aria-label="Previous algorithm">◀</button>
+            <button id="alg-prev" title="Algorithm − 1" aria-label="Previous algorithm">◀</button>
             <span id="alg-label" class="mono">01/32</span>
-            <button id="alg-next" title="Algorithm + 1 (])" aria-label="Next algorithm">▶</button>
+            <button id="alg-next" title="Algorithm + 1" aria-label="Next algorithm">▶</button>
           </span>
+          <button id="key-sync" class="sync-toggle" title="Oscillator key sync — phase resets on every note"
+                  aria-pressed="false">SYNC</button>
           <label class="fb-control" title="Feedback amount">
             FB<input type="range" id="feedback" min="0" max="7" step="1"><span id="feedback-val" class="mono">3</span>
           </label>
@@ -64,9 +70,14 @@
       </div>
 
       <div class="panel lfo-panel">
-        <div class="panel-head"><span class="panel-title">VOICE / LFO</span></div>
+        <div class="panel-head"><span class="panel-title">LFO</span></div>
         <div class="lfo-waves" id="lfo-waves" role="group" aria-label="LFO waveform"></div>
         <div class="lfo-sliders" id="lfo-sliders"></div>
+      </div>
+
+      <div class="panel fx-panel">
+        <div class="panel-head"><span class="panel-title">MASTER FX</span></div>
+        <div class="lfo-sliders" id="fx-sliders"></div>
       </div>
     </section>
 
