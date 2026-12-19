@@ -1,24 +1,28 @@
 //! The audio engine: a pool of DX7 voices rendered sample-serial.
 //!
 //! Each voice holds an `Arc<Patch>` (swapped atomically on patch changes from
-//! the TUI thread) plus its envelopes, oscillator states and LFO. Rendering
-//! walks the algorithm in topological order in 64-sample blocks (the DX7's
-//! own cadence): once per block the 4-stage envelopes advance and per-op
-//! gains are computed, then gains are linearly interpolated across the block.
-//! Carriers are summed and scaled (`0.35 / sqrt(carrier_count)` per-voice
-//! normalization for headroom). The raw stereo sum then runs through the
-//! stereo chorus (a zero-allocation 2-voice quadrature-LFO BBD,
-//! `dx7/fx.rs`), the room reverb (a zero-allocation 4-channel Hadamard
-//! FDN, `dx7/fx.rs`), the master volume taper, the soft saturator and the
-//! per-channel DC blocker, so effect tails stay soft-limited and DC-free.
+//! the TUI thread) plus its envelopes, oscillator states, LFO and pitch
+//! envelope. Rendering walks the algorithm in topological order in 64-sample
+//! blocks (the DX7's own cadence): once per block the 4-stage envelopes and
+//! the PEG advance and per-op gains are computed, then gains are linearly
+//! interpolated across the block. Operators with `fixed_freq_hz > 0` run at
+//! their absolute frequency, bypassing note ratio, detune and the pitch
+//! factor (bend/LFO/PEG) entirely — the home of inharmonic acoustic
+//! artifacts like a wooden hammer thump. Carriers are summed and scaled
+//! (`0.35 / sqrt(carrier_count)` per-voice normalization for headroom). The
+//! raw stereo sum then runs through the stereo chorus (a zero-allocation
+//! 2-voice quadrature-LFO BBD, `dx7/fx.rs`), the room reverb (a
+//! zero-allocation 4-channel Hadamard FDN, `dx7/fx.rs`), the master volume
+//! taper, the soft saturator and the per-channel DC blocker, so effect
+//! tails stay soft-limited and DC-free.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::dx7::algorithm::{Algorithm, ALGORITHMS};
 use crate::dx7::operator::{
-    compute_outlevel, level_gain, lfo_pmd_to_cents, scale_level, scale_rate, DexedEnvelope,
-    LfoState, OperatorState, WaveTables, BLOCK_SAMPLES,
+    compute_outlevel, level_gain, lfo_pmd_to_cents, rate_to_units_per_sec, scale_level, scale_rate,
+    DexedEnvelope, LfoState, OperatorState, WaveTables, BLOCK_SAMPLES,
 };
 use crate::dx7::fx::{FdnReverb, StereoChorus};
 use crate::dx7::patch::{Patch, POLYPHONY};
@@ -27,6 +31,88 @@ use crate::dx7::patch::{Patch, POLYPHONY};
 /// the modulator's post-gain output to the target's phase input 1:1 (weight
 /// 1.0); this constant matches it.
 const FM_DEPTH: f32 = 1.0;
+
+/// DX7 pitch-envelope level (0..=99) to pitch offset in cents.
+///
+/// 50 is the neutral center (exactly 0 cents). The curve is a 1.5-power
+/// around the center: fine control near 50 (a 2-level deviation moves
+/// ~20 cents — the piano hammer stretch and the brass attack scoop live in
+/// this region) and steep at the ends, clamped to ±2400 cents (±24
+/// semitones) at levels 0 and 99.
+fn peg_cents_at(level: f32) -> f32 {
+    let x = level - 50.0;
+    let mag = (x.abs() / 49.0).powf(1.5) * 2400.0;
+    x.signum() * mag.min(2400.0)
+}
+
+/// The 4-stage pitch envelope (DX7 PEG): the same L4 ->(R1) L1 ->(R2) L2
+/// ->(R3) L3 chain as the amplitude envelope, but in pitch. State is
+/// evaluated once per render block — the per-sample pitch-factor
+/// interpolation in `render_block` glides the block's PEG step, so the
+/// envelope never steps at the 689 Hz block edges.
+#[derive(Clone, Copy, Debug)]
+pub struct PitchEnv {
+    /// Segment: 0..=2 run the note-on chain toward L1/L2/L3, 3 parks at L3
+    /// (sustain hold), 4 runs the release L3 -> L4.
+    seg: u8,
+    /// Current pitch level in DX7 level units (50 = neutral), continuous so
+    /// the block-level steps stay smooth.
+    level: f32,
+}
+
+impl PitchEnv {
+    /// A parked, neutral envelope (never keyed): holds L3 = 50 = 0 cents.
+    fn new() -> Self {
+        Self { seg: 3, level: 50.0 }
+    }
+
+    /// Key-on: restart the chain at L4 (the DX7 PEG always starts from the
+    /// last level) and run R1/R2/R3 toward L1/L2/L3.
+    fn key_on(&mut self, levels: [u8; 4]) {
+        self.seg = 0;
+        self.level = levels[3] as f32;
+    }
+
+    /// Key-off: run the release segment R4 back toward L4.
+    fn key_off(&mut self) {
+        self.seg = 4;
+    }
+
+    /// Advance `n` samples along the segment chain and return the pitch
+    /// offset in cents for this block. A fast segment can complete (and
+    /// hand over to the next) inside one block; the leftover time budget
+    /// carries into the following segment. Levels all 50 keep the level
+    /// pinned at exactly 50.0, so the offset is exactly 0.0 and the render
+    /// is bit-identical to a patch without a PEG.
+    fn advance(&mut self, n: u32, rates: [u8; 4], levels: [u8; 4], sample_rate: f32) -> f32 {
+        let mut budget = n as f32 / sample_rate; // seconds of this block
+        loop {
+            let (target, rate) = match self.seg {
+                0 => (levels[0] as f32, rates[0]),
+                1 => (levels[1] as f32, rates[1]),
+                2 => (levels[2] as f32, rates[2]),
+                // Sustain holds L3; release runs L3 -> L4.
+                3 => (levels[2] as f32, rates[2]),
+                _ => (levels[3] as f32, rates[3]),
+            };
+            let speed = rate_to_units_per_sec(rate); // level units / second
+            let dist = target - self.level;
+            let need = dist.abs() / speed; // seconds to close the segment
+            if need <= budget {
+                self.level = target;
+                budget -= need;
+                if self.seg >= 3 {
+                    break; // parked (sustain hold or release finished)
+                }
+                self.seg += 1;
+            } else {
+                self.level += dist.signum() * budget * speed;
+                break;
+            }
+        }
+        peg_cents_at(self.level)
+    }
+}
 
 /// One voice: patch + envelopes + oscillator states + LFO + the algorithm
 /// cache, described in the module docs.
@@ -40,7 +126,14 @@ pub struct Voice {
     pub prev_gain: [f32; 6],
     /// Per-operator base phase increment per sample (Hz / sample_rate),
     /// excluding bend/LFO pitch (applied per block as a single factor).
+    /// Fixed-frequency operators (`fixed_freq_hz > 0`) carry their absolute
+    /// Hz / sample_rate here instead.
     pub freq_inc: [f32; 6],
+    /// Per-operator fixed-frequency flag: when true the operator's phase
+    /// advances by `freq_inc[i]` alone — the per-block pitch factor (bend /
+    /// LFO / PEG) is bypassed, so the operator stays locked to its absolute
+    /// frequency for the life of the voice.
+    pub fixed_freq: [bool; 6],
     /// Modulation routing from the algorithm: for each op, the source ops
     /// that modulate it (flattened from `Algorithm::mod_matrix`).
     pub mod_pairs: [[u8; 6]; 6],
@@ -63,6 +156,10 @@ pub struct Voice {
     /// the block, so bends and wheel sweeps glide instead of stepping at
     /// the 689 Hz block edges.
     pub prev_pitch_factor: f32,
+    /// The 4-stage pitch envelope (DX7 PEG): evaluated once per block, its
+    /// cents offset folds into the block's pitch factor alongside bend and
+    /// LFO PMD.
+    pub peg: PitchEnv,
     /// True while the sustain pedal holds this voice (key released, envelope
     /// parked in the sustain stage until the pedal lifts).
     pub sustained: bool,
@@ -83,6 +180,7 @@ impl Voice {
             ops: std::array::from_fn(|_| OperatorState::new()),
             prev_gain: [0.0; 6],
             freq_inc: [0.0; 6],
+            fixed_freq: [false; 6],
             mod_pairs: [[0; 6]; 6],
             mod_counts: [0; 6],
             lfo: LfoState::new(),
@@ -94,6 +192,7 @@ impl Voice {
             fb_buf: [0.0, 0.0],
             prev_amp_mod: [1.0; 6],
             prev_pitch_factor: 1.0,
+            peg: PitchEnv::new(),
             sustained: false,
             carrier_count: 2,
             active: false,
@@ -115,6 +214,8 @@ impl Voice {
         // Pitch-factor ramp starts neutral: the block interpolates from
         // here to the bend/LFO target, never from a stolen voice's last.
         self.prev_pitch_factor = 1.0;
+        // The PEG restarts from L4 on every key-on (DX7 behavior).
+        self.peg.key_on(patch.peg_levels);
         // Oscillator key sync: every note-on restarts the operators from
         // phase 0 with a clean output, so consecutive attacks are identical
         // transients (opt out per patch with osc_key_sync = false).
@@ -161,6 +262,15 @@ impl Voice {
     fn refresh_frequency_cache(&mut self) {
         let note_hz = Patch::note_hz(self.note);
         for (i, op) in self.patch.operators.iter().enumerate() {
+            if op.fixed_freq_hz > 0.0 {
+                // Fixed-frequency operator: absolute Hz, no note ratio and
+                // no detune — the render loop also bypasses the pitch
+                // factor for it (see `fixed_freq`).
+                self.fixed_freq[i] = true;
+                self.freq_inc[i] = op.fixed_freq_hz / self.sample_rate;
+                continue;
+            }
+            self.fixed_freq[i] = false;
             let detune = 2.0f32.powf(Patch::detune_cents(op.detune, note_hz) / 1200.0);
             self.freq_inc[i] =
                 note_hz * Patch::op_multiplier(op) * detune / self.sample_rate;
@@ -218,6 +328,9 @@ impl Voice {
         for env in self.envs.iter_mut() {
             env.keydown(false);
         }
+        // The PEG runs its release segment (L3 -> L4) alongside the
+        // amplitude envelopes.
+        self.peg.key_off();
     }
 
     /// True while any carrier's envelope is still moving (not parked at
@@ -273,6 +386,10 @@ impl Voice {
         // Mod wheel adds up to +50 cents of LFO pitch depth (vibrato) on top
         // of the patch's own PMD — expressive even when lfo_pmd == 0.
         let pmd_cents = (lfo_pmd_to_cents(patch.lfo_pmd) + mod_wheel * 50.0) * lfo_val;
+        // Pitch envelope: one evaluation per block (its step is glided by
+        // the pitch-factor interpolation below). Neutral levels (all 50)
+        // return exactly 0.0, leaving the render bit-identical.
+        let peg_cents = self.peg.advance(n as u32, patch.peg_rates, patch.peg_levels, sample_rate);
 
         // Per-operator AMD targets (LFO amplitude modulation, documented
         // linearized approximation — see operator.rs). AMD attenuates only:
@@ -303,12 +420,12 @@ impl Voice {
         // 6-carrier algorithms, so scale by 1/sqrt(carriers) with headroom.
         let norm = 0.35 / (self.carrier_count.max(1) as f32).sqrt();
 
-        // Bend + LFO pitch modulation: the block's target factor is computed
-        // once, then linearly interpolated from the previous block's factor
-        // across the block, so bend and wheel glides never step at the
-        // 689 Hz block edges.
+        // Bend + LFO pitch modulation + PEG: the block's target factor is
+        // computed once, then linearly interpolated from the previous
+        // block's factor across the block, so bend, wheel and PEG glides
+        // never step at the 689 Hz block edges.
         let bend_cents = self.bend * 100.0;
-        let cur_pf = 2.0f32.powf((bend_cents + pmd_cents) / 1200.0);
+        let cur_pf = 2.0f32.powf((bend_cents + pmd_cents + peg_cents) / 1200.0);
         let mut pf = self.prev_pitch_factor;
         let pf_delta = (cur_pf - pf) / n as f32;
         self.prev_pitch_factor = cur_pf;
@@ -352,7 +469,13 @@ impl Voice {
                 // Advance the oscillator phase with the per-sample
                 // increment (freq_inc x interpolated pitch factor; kept in
                 // [0, 1) to avoid f32 precision loss over long tails).
-                let inc_s = self.freq_inc[i] * pf;
+                // Fixed-frequency operators bypass the pitch factor: their
+                // increment is absolute, so bend/LFO/PEG never move them.
+                let inc_s = if self.fixed_freq[i] {
+                    self.freq_inc[i]
+                } else {
+                    self.freq_inc[i] * pf
+                };
                 let st = &mut self.ops[i];
                 st.phase += inc_s;
                 if st.phase >= 1.0 {
@@ -796,6 +919,7 @@ mod tests {
             kls_right_depth: 0,
             kls_left_curve: 0,
             kls_right_curve: 0,
+            fixed_freq_hz: 0.0,
         };
         p
     }
@@ -1128,6 +1252,7 @@ mod tests {
             kls_right_depth: 0, // set per engine below
             kls_left_curve: 0,
             kls_right_curve: 0, // 0 = -LIN
+            fixed_freq_hz: 0.0,
         };
         let rate = 44100.0;
         let render = |depth: u8, note: u8| {
@@ -1417,5 +1542,145 @@ mod tests {
         // scale (the dry dip leaves headroom for the wet pair).
         let peak = buf.iter().cloned().fold(0.0f32, f32::max);
         assert!(peak <= 1.05, "chorus render exceeds full scale: {peak}");
+    }
+
+    #[test]
+    fn peg_level_mapping_is_centered_and_bounded() {
+        // 50 is exactly neutral.
+        assert_eq!(peg_cents_at(50.0), 0.0);
+        // Fine around the center: a 2-level deviation moves ~20 cents
+        // (the hammer-stretch / attack-scoop region).
+        let up = peg_cents_at(52.0);
+        let down = peg_cents_at(48.0);
+        assert!(up > 10.0 && up < 30.0, "level 52 -> {up} cents");
+        assert!(down < -10.0 && down > -30.0, "level 48 -> {down} cents");
+        // Extremes reach +/-24 semitones.
+        assert!((peg_cents_at(0.0) + 2400.0).abs() < 1e-3, "level 0 floor");
+        assert!((peg_cents_at(99.0) - 2400.0).abs() < 1e-3, "level 99 ceiling");
+        // Monotonic across the whole range.
+        let mut prev = f32::NEG_INFINITY;
+        for l in 0..=99u8 {
+            let c = peg_cents_at(l as f32);
+            assert!(c >= prev, "level {l} breaks monotonicity");
+            assert!(c.abs() <= 2400.0, "level {l} exceeds +/-2400 cents");
+            prev = c;
+        }
+    }
+
+    #[test]
+    fn peg_neutral_levels_render_bit_identical_and_active_peg_moves_pitch() {
+        let render = |p: Patch| {
+            let mut e = Engine::new(p);
+            e.note_on(60, 100);
+            let mut buf = vec![0.0f32; 4410 * 2];
+            e.render(&mut buf, 44100.0);
+            buf
+        };
+        // Neutral levels with SLOW rates: the rates alone must never move
+        // the pitch — the render is bit-identical to the default (fast
+        // rates, neutral levels) patch, which is the pre-PEG behavior.
+        let mut slow = audible_patch();
+        slow.peg_rates = [20, 20, 20, 20];
+        slow.peg_levels = [50, 50, 50, 50];
+        let a = render(slow);
+        let b = render(audible_patch());
+        assert_eq!(a, b, "neutral PEG levels must render bit-identically");
+        // An active PEG (wild L1/L2 excursion) must change the render:
+        // the wiring is live, not decorative.
+        let mut active = audible_patch();
+        active.peg_rates = [90, 60, 99, 99];
+        active.peg_levels = [20, 80, 50, 50];
+        let c = render(active);
+        assert_ne!(b, c, "active PEG had no effect on the render");
+        assert!(c.iter().all(|s| s.is_finite()), "PEG render has NaN/Inf");
+    }
+
+    #[test]
+    fn peg_strike_stretch_rises_on_attack() {
+        // The bank's hammer stretch: level L1 = 51 at rate 96. One sample
+        // into the note the PEG level must already sit above neutral —
+        // the stretch rides the attack, then settles back through R2.
+        let mut p = audible_patch();
+        p.peg_rates = [96, 78, 99, 99];
+        p.peg_levels = [51, 50, 50, 50];
+        let mut e = Engine::new(p);
+        e.note_on(60, 100);
+        let mut buf = vec![0.0f32; 2]; // one frame == one 1-sample block
+        e.render(&mut buf, 44100.0);
+        assert!(
+            e.voices[0].peg.level > 50.0,
+            "strike stretch did not rise: level {}",
+            e.voices[0].peg.level
+        );
+        // And it settles back to neutral once the chain completes.
+        let mut buf2 = vec![0.0f32; 44100 * 2];
+        e.render(&mut buf2, 44100.0);
+        assert!(
+            (e.voices[0].peg.level - 50.0).abs() < 0.01,
+            "strike stretch did not settle: level {}",
+            e.voices[0].peg.level
+        );
+    }
+
+    #[test]
+    fn fixed_freq_operator_locks_to_absolute_hz() {
+        // A single-carrier tower with every other operator silenced and
+        // the carrier locked to 110 Hz: the render must measure ~110 Hz
+        // no matter which note is keyed, and pitch bend must not move it.
+        let patch = |note_lock: bool| {
+            let mut p = audible_patch();
+            for op in p.operators.iter_mut().skip(1) {
+                op.level1 = 0;
+                op.level2 = 0;
+                op.level3 = 0;
+                op.level4 = 0;
+            }
+            if note_lock {
+                p.operators[0].fixed_freq_hz = 110.0;
+            }
+            p
+        };
+        let measure_hz = |note: u8, bend: f32| {
+            let mut e = Engine::new(patch(true));
+            e.note_on(note, 100);
+            if bend != 0.0 {
+                e.set_bend(bend);
+            }
+            // Sanity: the cache carries the absolute increment.
+            let v = &e.voices[0];
+            assert!(v.fixed_freq[0], "fixed_freq flag not set");
+            assert!((v.freq_inc[0] - 110.0 / 44100.0).abs() < 1e-6);
+            let rate = 44100.0f32;
+            let skip = (0.05 * rate) as usize; // let the attack settle
+            let n = (0.5 * rate) as usize;
+            let mut buf = vec![0.0f32; n * 2];
+            e.render(&mut buf, rate);
+            // Consecutive left-channel samples: sign changes / 2 = cycles.
+            let left: Vec<f32> = buf.iter().step_by(2).copied().collect();
+            let mut crossings = 0usize;
+            for w in left[skip..].windows(2) {
+                if (w[0] >= 0.0) != (w[1] >= 0.0) {
+                    crossings += 1;
+                }
+            }
+            (crossings / 2) as f32 / (0.45f32)
+        };
+        for (note, bend) in [(60u8, 0.0f32), (96, 0.0), (36, 2.0), (84, -2.0)] {
+            let hz = measure_hz(note, bend);
+            assert!(
+                (hz - 110.0).abs() < 3.0,
+                "note {note} bend {bend}: measured {hz} Hz, expected ~110"
+            );
+        }
+        // Ratio mode still tracks the note (the bypass is per-operator).
+        let mut e = Engine::new(patch(false));
+        e.note_on(60, 100);
+        let ratio_inc = e.voices[0].freq_inc[0];
+        e.note_on(72, 100);
+        let v72 = e.voices.iter().find(|v| v.active && v.note == 72).unwrap();
+        assert!(
+            (v72.freq_inc[0] / ratio_inc - 2.0).abs() < 1e-4,
+            "ratio mode lost note tracking"
+        );
     }
 }

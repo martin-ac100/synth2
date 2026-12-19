@@ -207,6 +207,12 @@ fn build_piano(s: &PianoSpec) -> Patch {
             reverb_decay: 55,
             reverb_damp: 45,
             chorus_mix: 0,
+            // Concert-grand strike stretch: a fast R1 lifts the pitch a
+            // hair sharp at the hammer moment (L1 = 51), R2 settles it
+            // back to neutral — the inharmonic "stretch" of a real piano
+            // attack, without touching the sustained pitch.
+            peg_rates: [96, 78, 99, 99],
+            peg_levels: [51, 50, 50, 50],
             operators: [
                 // OP1 shimmer carrier: glassy top partial (OP2 drives it).
                 // Carriers never carry the KLS roll-off — they keep full
@@ -284,6 +290,8 @@ fn build_piano(s: &PianoSpec) -> Patch {
                 reverb_decay: 55,
                 reverb_damp: 45,
                 chorus_mix: 0,
+                peg_rates: [99, 99, 99, 99],
+                peg_levels: [50, 50, 50, 50],
                 operators: [
                     // OP1 carrier: fundamental (or strike tone), two-stage
                     // knee at level2; no KLS roll-off on carriers. The warm
@@ -306,8 +314,20 @@ fn build_piano(s: &PianoSpec) -> Patch {
                     // crushed level1.
                     OperatorPatch { output_level: 88, rate_scaling: krs23, ..op(2, if strike { 37 } else { 0 }, W_SINE, [s.att.saturating_add(6).min(99), s.dec.saturating_add(8).min(95), d2.saturating_add(6).min(97), rel.saturating_sub(2).max(12)], [s.up3, s.up3.saturating_sub(7), 0, 0], v_car) },
                     // OP4 carrier 3x (fine 90 = 3.9x when striking): per-voice
-                    // level (up4), decays +14 faster than the fundamental
-                    OperatorPatch { output_level: 90, rate_scaling: krs23, ..op(3, if strike { 90 } else { 0 }, W_SINE, [s.att.saturating_add(8).min(99), s.dec.saturating_add(14).min(95), d2.saturating_add(10).min(97), rel.saturating_sub(4).max(10)], [s.up4, s.up4.saturating_sub(7), 0, 0], v_car) },
+                    // level (up4), decays +14 faster than the fundamental.
+                    // FELT GRAND repurposes this quiet 3x slot as the wooden
+                    // hammer thump: a fixed-frequency 110 Hz carrier with a
+                    // fast, dead envelope — a pitch-independent woody knock
+                    // under every strike, no matter which key is held.
+                    if s.name == "FELT GRAND" && !strike {
+                        OperatorPatch {
+                            output_level: 90,
+                            fixed_freq_hz: 110.0,
+                            ..op(1, 0, W_SINE, [s.att.saturating_add(8).min(99), 64, 44, s.dec.saturating_sub(6).max(20)], [52, 0, 0, 0], v_car)
+                        }
+                    } else {
+                        OperatorPatch { output_level: 90, rate_scaling: krs23, ..op(3, if strike { 90 } else { 0 }, W_SINE, [s.att.saturating_add(8).min(99), s.dec.saturating_add(14).min(95), d2.saturating_add(10).min(97), rel.saturating_sub(4).max(10)], [s.up4, s.up4.saturating_sub(7), 0, 0], v_car) }
+                    },
                     // OP5 unison body carrier: the warm recipe runs a true
                     // detuned unison (1x, detune +3, hot levels) alongside
                     // OP1 (uni) and mirrors its decay exactly; the strike
@@ -369,6 +389,8 @@ fn build_piano(s: &PianoSpec) -> Patch {
             reverb_decay: 55,
             reverb_damp: 45,
             chorus_mix: 0,
+            peg_rates: [99, 99, 99, 99],
+            peg_levels: [50, 50, 50, 50],
             operators: [
                 // OP1 carrier: fundamental, two-stage knee; no carrier roll-off.
                 // The primary carrier runs hot (94/76) for a healthy
@@ -385,8 +407,13 @@ fn build_piano(s: &PianoSpec) -> Patch {
                 roll(OperatorPatch { output_level: 92, ..op(4, 0, W_SINE, [s.att.saturating_add(8).min(99), s.dec.saturating_sub(2).max(14), d2.saturating_sub(2).max(10), rel.max(14)], [56, 6, 0, 0], 0) }),
                 // OP5 modulator -> OP4: plain 2x shimmer (integer ratio)
                 roll(OperatorPatch { output_level: 92, ..op(2, 0, W_SINE, [s.att.saturating_add(10).min(99), s.dec.saturating_sub(6).max(12), d2.saturating_sub(4).max(8), rel.saturating_sub(2).max(12)], [40, 4, 0, 0], 0) }),
-                // OP6 modulator -> OP5: glassy top
-                roll(OperatorPatch { output_level: 92, ..op(7, 0, W_SINE, [s.att.saturating_add(12).min(99), s.dec.saturating_sub(4).max(12), d2.saturating_sub(2).max(8), rel.max(12)], [36, 4, 0, 0], 0) }),
+                // OP6 modulator -> OP5: the upright's wooden hammer thump —
+                // a fixed-frequency 110 Hz oscillator with a fast, dead
+                // envelope riding the modulation chain, so every strike
+                // carries a pitch-independent woody knock regardless of the
+                // keyed note (the old 7x glassy-top partial is gone: the
+                // thump IS the upright's character now).
+                roll(OperatorPatch { output_level: 92, fixed_freq_hz: 110.0, ..op(1, 0, W_SINE, [s.att.saturating_add(12).min(99), 68, 48, rel.max(14)], [48, 0, 0, 0], 0) }),
             ],
         },
         PianoFam::Cp7 => Patch {
@@ -405,6 +432,8 @@ fn build_piano(s: &PianoSpec) -> Patch {
             reverb_decay: 55,
             reverb_damp: 45,
             chorus_mix: 0,
+            peg_rates: [99, 99, 99, 99],
+            peg_levels: [50, 50, 50, 50],
             operators: [
                 // OP1 carrier: tine fundamental, two-stage knee; no carrier
                 // roll-off (the KLS belongs to the modulators only). The
@@ -540,6 +569,8 @@ fn build_ep(s: &EpSpec) -> Patch {
                 reverb_decay: 55,
                 reverb_damp: 45,
                 chorus_mix: 0,
+                peg_rates: [99, 99, 99, 99],
+                peg_levels: [50, 50, 50, 50],
                 operators: [
                     // OP1 shimmer carrier: glass partial (OP2 drives it)
                     op(4, 0, W_SINE, [s.att.saturating_add(10).min(99), s.dec.saturating_sub(10).max(12), d2.saturating_sub(6).max(8), rel.saturating_sub(4).max(10)], [if suitcase { 40 } else { 34 }, if suitcase { 33 } else { 27 }, 0, 0], 0),
@@ -577,6 +608,8 @@ fn build_ep(s: &EpSpec) -> Patch {
                 reverb_decay: 55,
                 reverb_damp: 45,
                 chorus_mix: 0,
+                peg_rates: [99, 99, 99, 99],
+                peg_levels: [50, 50, 50, 50],
                 operators: [
                     // OP1 carrier: reed fundamental, two-stage knee; the square
                     // reed buzz comes from the OP2 feedback modulator
@@ -608,6 +641,8 @@ fn build_ep(s: &EpSpec) -> Patch {
                 reverb_decay: 55,
                 reverb_damp: 45,
                 chorus_mix: 0,
+                peg_rates: [99, 99, 99, 99],
+                peg_levels: [50, 50, 50, 50],
                 operators: [
                     // OP1 carrier: clav fundamental, two-stage knee
                     OperatorPatch { rate_scaling: s.krs, ..op(1, 0, W_SINE, [s.att, s.dec, d2, rel], [77, 63, 0, 0], s.kvs) },
@@ -638,6 +673,8 @@ fn build_ep(s: &EpSpec) -> Patch {
                 reverb_decay: 55,
                 reverb_damp: 45,
                 chorus_mix: 0,
+                peg_rates: [99, 99, 99, 99],
+                peg_levels: [50, 50, 50, 50],
                 operators: [
                     // OP1 carrier: quill fundamental, two-stage knee
                     OperatorPatch { rate_scaling: s.krs, ..op(1, 0, W_SINE, [s.att, s.dec, d2, rel], [78, 64, 0, 0], s.kvs) },
@@ -668,6 +705,8 @@ fn build_ep(s: &EpSpec) -> Patch {
                 reverb_decay: 55,
                 reverb_damp: 45,
                 chorus_mix: 0,
+                peg_rates: [99, 99, 99, 99],
+                peg_levels: [50, 50, 50, 50],
                 operators: [
                     // OP1 carrier (UI 16's only carrier): two-stage knee
                     OperatorPatch { rate_scaling: s.krs, ..op(1, 0, W_SINE, [s.att, s.dec, d2, rel], [77, 63, 0, 0], s.kvs) },
@@ -781,6 +820,8 @@ fn build_organ(s: &OrganSpec) -> Patch {
                 reverb_decay: 55,
                 reverb_damp: 45,
                 chorus_mix: 0,
+                peg_rates: [99, 99, 99, 99],
+                peg_levels: [50, 50, 50, 50],
                 operators: [
                     // 16' sub-octave
                     drawbar(0, 0, s.l16, s.kvs, 0, s),
@@ -817,6 +858,8 @@ fn build_organ(s: &OrganSpec) -> Patch {
                 reverb_decay: 55,
                 reverb_damp: 45,
                 chorus_mix: 0,
+                peg_rates: [99, 99, 99, 99],
+                peg_levels: [50, 50, 50, 50],
                 operators: [
                     // OP1 carrier: 8' fundamental
                     drawbar(1, 0, s.l8.max(74), s.kvs, if leslie { 1 } else { 0 }, s),
@@ -853,6 +896,8 @@ fn build_organ(s: &OrganSpec) -> Patch {
                 reverb_decay: 55,
                 reverb_damp: 45,
                 chorus_mix: 0,
+                peg_rates: [99, 99, 99, 99],
+                peg_levels: [50, 50, 50, 50],
                 operators: [
                     drawbar(0, 0, s.l16, s.kvs, 0, s),
                     drawbar(1, 0, s.l8, s.kvs, 0, s),
@@ -884,6 +929,8 @@ fn build_organ(s: &OrganSpec) -> Patch {
                 reverb_decay: 55,
                 reverb_damp: 45,
                 chorus_mix: 0,
+                peg_rates: [99, 99, 99, 99],
+                peg_levels: [50, 50, 50, 50],
                 operators: [
                     op(0, 0, W_SQUARE, [s.att, 30, 30, s.rel], [s.l16, s.l16, s.l16, 0], s.kvs),
                     op(1, 0, W_SQUARE, [s.att, 30, 30, s.rel], [s.l8, s.l8, s.l8, 0], s.kvs),
@@ -992,6 +1039,8 @@ fn build_string(s: &StringSpec) -> Patch {
                 reverb_decay: 55,
                 reverb_damp: 45,
                 chorus_mix: 0,
+                peg_rates: [99, 99, 99, 99],
+                peg_levels: [50, 50, 50, 50],
                 operators: [
                     // OP1 carrier: the body
                     OperatorPatch { ams: if s.amd > 0 { 2 } else { 0 }, ..op(1, 0, W_SINE, [s.att, s.dec, d2, 30], [76, s.sus, s.sus.saturating_mul(7) / 10, 18], 2) },
@@ -1027,6 +1076,8 @@ fn build_string(s: &StringSpec) -> Patch {
                 reverb_decay: 55,
                 reverb_damp: 45,
                 chorus_mix: 0,
+                peg_rates: [99, 99, 99, 99],
+                peg_levels: [50, 50, 50, 50],
                 operators: [
                     op(1, 0, W_SINE, [s.att, s.dec, d2, 30], [77, s.sus, s.sus.saturating_mul(7) / 10, 18], 2),
                     op(1, 0, W_SINE, [s.att, s.dec, d2, 30], [s.bright, s.bright.saturating_mul(6) / 10, s.bright.saturating_mul(4) / 10, 10], 0),
@@ -1056,6 +1107,8 @@ fn build_string(s: &StringSpec) -> Patch {
                 reverb_decay: 55,
                 reverb_damp: 45,
                 chorus_mix: 0,
+                peg_rates: [99, 99, 99, 99],
+                peg_levels: [50, 50, 50, 50],
                 operators: [
                     op(1, 0, W_SINE, [s.att, s.dec, d2, 30], [76, s.sus, s.sus.saturating_mul(7) / 10, 18], 2),
                     op(1, 0, W_SINE, [s.att, s.dec, d2, 30], [s.bright, s.bright.saturating_mul(6) / 10, s.bright.saturating_mul(4) / 10, 10], 0),
@@ -1087,6 +1140,8 @@ fn build_string(s: &StringSpec) -> Patch {
                 reverb_decay: 55,
                 reverb_damp: 45,
                 chorus_mix: 0,
+                peg_rates: [99, 99, 99, 99],
+                peg_levels: [50, 50, 50, 50],
                 operators: [
                     OperatorPatch { detune: dets[0], ..op(1, 0, W_SAW, [s.att, s.dec, d2, 30], [l[0], s.sus, s.sus.saturating_mul(7) / 10, 16], 2) },
                     OperatorPatch { detune: dets[1], ..op(1, 0, W_SAW, [s.att, s.dec, d2, 30], [l[1], s.sus, s.sus.saturating_mul(7) / 10, 16], 0) },
@@ -1117,6 +1172,8 @@ fn build_string(s: &StringSpec) -> Patch {
                 reverb_decay: 55,
                 reverb_damp: 45,
                 chorus_mix: 0,
+                peg_rates: [99, 99, 99, 99],
+                peg_levels: [50, 50, 50, 50],
                 operators: [
                     // Hot carrier: the pluck must stay audible through the
                     // whole early window even with the very fast rate2.
@@ -1148,6 +1205,8 @@ fn build_string(s: &StringSpec) -> Patch {
                 reverb_decay: 55,
                 reverb_damp: 45,
                 chorus_mix: 0,
+                peg_rates: [99, 99, 99, 99],
+                peg_levels: [50, 50, 50, 50],
                 operators: [
                     OperatorPatch { ams: if s.amd > 0 { 2 } else { 0 }, ..op(1, 0, W_SINE, [s.att, s.dec, d2, 30], [77, s.sus, s.sus.saturating_mul(7) / 10, 18], 2) },
                     op(1, 0, W_SINE, [s.att, s.dec, d2, 30], [s.bright, s.bright.saturating_mul(6) / 10, s.bright.saturating_mul(4) / 10, 10], 0),
@@ -1260,6 +1319,8 @@ fn build_synth(s: &SynthSpec) -> Patch {
                 reverb_decay: 55,
                 reverb_damp: 45,
                 chorus_mix: 0,
+                peg_rates: [99, 99, 99, 99],
+                peg_levels: [50, 50, 50, 50],
                 operators: [
                     op(1, 0, s.w, [s.att, s.dec, d2, s.rel], [78, s.sus, s.sus.saturating_mul(7) / 10, 20], s.kvs),
                     op(s.mc, s.mf, s.w, [s.att.saturating_add(2).min(99), s.dec.saturating_add(4).min(99), d2, s.rel.saturating_add(4).min(99)], [s.ml, 46, 28, 13], s.kvs.saturating_add(1).min(7)),
@@ -1296,6 +1357,8 @@ fn build_synth(s: &SynthSpec) -> Patch {
                 reverb_decay: 55,
                 reverb_damp: 45,
                 chorus_mix: 0,
+                peg_rates: [99, 99, 99, 99],
+                peg_levels: [50, 50, 50, 50],
                 operators: [
                     voice(s.ratios[0], dets[0], levels[0], 5),
                     voice(s.ratios[1], dets[1], levels[1], 0),
@@ -1325,6 +1388,8 @@ fn build_synth(s: &SynthSpec) -> Patch {
                 reverb_decay: 55,
                 reverb_damp: 45,
                 chorus_mix: 0,
+                peg_rates: [99, 99, 99, 99],
+                peg_levels: [50, 50, 50, 50],
                 operators: [
                     op(1, 0, s.w, [s.att, s.dec, d2, s.rel], [78, 62, 48, 29], 7),
                     op(s.mc, s.mf, s.w, [s.att.saturating_add(2).min(99), s.dec.saturating_add(4).min(99), d2.saturating_sub(2).max(14), s.rel.saturating_add(2).min(99)], [s.ml, 48, 34, 18], 6),
@@ -1358,6 +1423,8 @@ fn build_synth(s: &SynthSpec) -> Patch {
                 reverb_decay: 55,
                 reverb_damp: 45,
                 chorus_mix: 0,
+                peg_rates: [99, 99, 99, 99],
+                peg_levels: [50, 50, 50, 50],
                 operators: [
                     // OP1 carrier: strike tone, two-stage knee at level2
                     OperatorPatch { rate_scaling: 5, ams: if s.amd > 0 { 1 } else { 0 }, ..op(1, 0, W_SINE, [s.att, s.dec, d2.saturating_sub(10).max(16), s.rel], [76, 62, 0, 0], s.kvs) },
@@ -1394,6 +1461,8 @@ fn build_synth(s: &SynthSpec) -> Patch {
                 reverb_decay: 55,
                 reverb_damp: 45,
                 chorus_mix: 0,
+                peg_rates: [99, 99, 99, 99],
+                peg_levels: [50, 50, 50, 50],
                 operators: [
                     op(1, 0, W_SINE, [s.att, 30, 25, 30], [74, s.sus, s.sus.saturating_mul(7) / 10, 26], 2),
                     // modulator: slower attack sweeps the pad open
@@ -1423,6 +1492,8 @@ fn build_synth(s: &SynthSpec) -> Patch {
                 reverb_decay: 55,
                 reverb_damp: 45,
                 chorus_mix: 0,
+                peg_rates: [99, 99, 99, 99],
+                peg_levels: [50, 50, 50, 50],
                 operators: [
                     OperatorPatch { rate_scaling: 4, ..op(1, 0, W_SINE, [s.att, s.dec, d2, s.rel], [78, s.sus.saturating_mul(7) / 10, s.sus.saturating_mul(5) / 10, 0], 6) },
                     op(2, 0, W_SINE, [s.att.saturating_add(2).min(99), s.dec.saturating_add(4).min(99), d2.saturating_sub(2).max(14), s.rel.saturating_add(2).min(99)], [s.ml, s.sus.saturating_mul(6) / 10, s.sus.saturating_mul(4) / 10, 0], 7),
@@ -1477,6 +1548,15 @@ fn synth_bank() -> Vec<Patch> {
         SynthSpec { name: "BRASS STAB", fam: SynthFam::Stab22, w: 0, mc: 2, mf: 0, ml: 84, fb: 5, ratios: [0; 5], spread: 0, att: 82, dec: 50, sus: 60, rel: 46, mat: 0, kvs: 0, pmd: 4, speed: 24, delay: 20, vol: 76, amd: 0, kls_rd: 0, kls_rc: 0 },
     ];
     bank.extend(SPECS.iter().map(build_synth));
+    // Brass attack scoop: the first PEG stage dips two levels below
+    // neutral (~ -20 cents), so every brass strike scoops up into pitch —
+    // the classic lip-bend attack. The legacy BRASS 1 / BREAK FREE BRASS
+    // presets carry the same scoop in their patch literals.
+    for p in bank.iter_mut() {
+        if matches!(p.name.as_str(), "SAW BRASS" | "BRASS STAB") {
+            p.peg_levels = [48, 50, 50, 50];
+        }
+    }
     bank
 }// ───────────────────────────────────────────────────────────── bank ─────
 
@@ -1965,6 +2045,81 @@ mod tests {
                     op.level1,
                     op.level2
                 );
+            }
+        }
+    }
+
+    /// PEG QA: the concert-grand family (UI 5) carries the subtle strike
+    /// stretch (L1 = 51 at fast R1, settling through R2), the brass voices
+    /// carry the attack scoop (L1 = 48), and every other voice stays
+    /// neutral — plus the fixed-frequency hammer thumps exist on exactly
+    /// the voices that were asked for them (FELT GRAND + the uprights) at
+    /// 110 Hz, and nowhere else in the bank.
+    #[test]
+    fn peg_and_fixed_freq_land_on_the_right_voices() {
+        const GRANDS: [&str; 9] = [
+            "GRAND 1",
+            "GRAND 2",
+            "GRAND 3",
+            "BRIGHT GRAND",
+            "SHIMMER PIANO",
+            "SALOON PIANO",
+            "HALL PIANO",
+            "LOW GRAND",
+            "DREAM PIANO",
+        ];
+        const BRASS: [&str; 4] = ["BRASS 1", "BREAK FREE BRASS", "SAW BRASS", "BRASS STAB"];
+        const THUMP: [&str; 5] = [
+            "FELT GRAND",
+            "UPRIGHT 1",
+            "UPRIGHT 2",
+            "STUDIO UPRIGHT",
+            "MUTED UPRIGHT",
+        ];
+        for p in factory_bank() {
+            if GRANDS.contains(&p.name.as_str()) {
+                assert_eq!(
+                    p.peg_levels,
+                    [51, 50, 50, 50],
+                    "{}: concert grand lost its strike stretch",
+                    p.name
+                );
+                assert_eq!(p.peg_rates, [96, 78, 99, 99], "{}: strike stretch rates", p.name);
+            } else if BRASS.contains(&p.name.as_str()) {
+                assert_eq!(
+                    p.peg_levels,
+                    [48, 50, 50, 50],
+                    "{}: brass lost its attack scoop",
+                    p.name
+                );
+            } else {
+                assert_eq!(
+                    p.peg_levels,
+                    [50, 50, 50, 50],
+                    "{}: unexpected PEG levels",
+                    p.name
+                );
+            }
+            let fixed: Vec<&str> = p
+                .operators
+                .iter()
+                .enumerate()
+                .filter(|(_, op)| op.fixed_freq_hz > 0.0)
+                .map(|(i, op)| {
+                    assert!(
+                        (op.fixed_freq_hz - 110.0).abs() < 1e-6,
+                        "{}: OP{} fixed freq {} is not the 110 Hz hammer",
+                        p.name,
+                        i + 1,
+                        op.fixed_freq_hz
+                    );
+                    "thump"
+                })
+                .collect();
+            if THUMP.contains(&p.name.as_str()) {
+                assert_eq!(fixed.len(), 1, "{}: missing the hammer thump", p.name);
+            } else {
+                assert!(fixed.is_empty(), "{}: unexpected fixed-freq operator", p.name);
             }
         }
     }

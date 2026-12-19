@@ -31,6 +31,7 @@ fn loud_patch() -> Patch {
         kls_right_depth: 0,
         kls_left_curve: 0,
         kls_right_curve: 0,
+        fixed_freq_hz: 0.0,
     };
     p
 }
@@ -108,6 +109,7 @@ fn neutral_krs_kls_patch() -> Patch {
         kls_right_depth: 0,
         kls_left_curve: 0,
         kls_right_curve: 0,
+        fixed_freq_hz: 0.0,
     };
     p
 }
