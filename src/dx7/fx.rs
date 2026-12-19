@@ -1,7 +1,8 @@
-//! Zero-allocation room reverb: a 4-channel feedback delay network (FDN)
-//! mixed by a unitary Hadamard matrix.
+//! Zero-allocation studio effects: a 4-channel Hadamard FDN room reverb
+//! ([`FdnReverb`]) and a 2-voice quadrature-LFO stereo BBD chorus
+//! ([`StereoChorus`]).
 //!
-//! The network is four mutually prime delay lines (prime lengths keep the
+//! The reverb network is four mutually prime delay lines (prime lengths keep the
 //! echoes from marching in lockstep) whose read values are lowpass-damped
 //! (HF absorption per pass, so the tail darkens as it decays), mixed by the
 //! 4x4 Hadamard matrix — energy-preserving, so stability rests entirely on
@@ -149,6 +150,133 @@ impl Default for FdnReverb {
     }
 }
 
+/// Maximum chorus delay-buffer length in samples. The center and depth of
+/// the modulated delay scale with the sample rate (`sample_rate / 44100`),
+/// so this leaves generous headroom: the 11 ms maximum sweep is 485
+/// samples at 44.1 kHz and only 2112 at 192 kHz. Reads clamp into the
+/// buffer instead of overflowing it.
+pub const CHORUS_MAX_DELAY: usize = 4096;
+
+/// Chorus LFO rate in Hz — the slow BBD-style modulation clock.
+const CHORUS_LFO_HZ: f32 = 0.45;
+/// Delay center at 44.1 kHz, in samples (7.5 ms).
+const CHORUS_CENTER: f32 = 330.75;
+/// Delay swing depth at 44.1 kHz, in samples (±3.5 ms): the two quadrature
+/// voices together sweep the classic 4..11 ms chorus range.
+const CHORUS_DEPTH: f32 = 154.35;
+/// Full circle in radians.
+const TAU: f32 = 2.0 * std::f32::consts::PI;
+
+/// A 2-voice stereo BBD-style chorus: one fixed-size delay line written
+/// with the mono mid of the input, read twice through linear interpolation
+/// at `center ± depth · lfo`, where the two reads are driven by a
+/// quadrature sine pair (sin / cos of one 0.45 Hz LFO). The 90° phase
+/// offset means the two wet voices almost never sit at the same delay, so
+/// the wet image is wide while the dry path keeps the original stereo
+/// placement.
+///
+/// Fixed-size: one `[f32; CHORUS_MAX_DELAY]` buffer, one write position and
+/// one LFO phase. After [`StereoChorus::new`] the per-sample
+/// [`StereoChorus::process`] performs zero heap allocations, so it is safe
+/// on the audio thread. `mix == 0` bypasses bit-exactly (the dry pair is
+/// returned untouched and no state is read or written), which keeps dry
+/// renders — and the golden checksums — identical.
+pub struct StereoChorus {
+    /// The delay line (fixed-size: no heap after `new`).
+    buf: [f32; CHORUS_MAX_DELAY],
+    /// Write position (the read head trails it by the modulated delay).
+    pos: usize,
+    /// Free-running LFO phase in [0, 1).
+    phase: f32,
+}
+
+impl StereoChorus {
+    /// A cleared chorus: silent line, write head and LFO phase at zero.
+    pub fn new() -> Self {
+        Self {
+            buf: [0.0; CHORUS_MAX_DELAY],
+            pos: 0,
+            phase: 0.0,
+        }
+    }
+
+    /// True when nothing has ever been written: buffer, position and LFO
+    /// phase all zero. Used to assert the mix-0 bypass leaves the chorus
+    /// untouched.
+    pub fn is_clear(&self) -> bool {
+        self.pos == 0
+            && self.phase == 0.0
+            && self.buf.iter().all(|&v| v == 0.0)
+    }
+
+    /// Process one stereo sample pair and return the (dry + wet) pair.
+    ///
+    /// `mix` 0..=99 selects the wet amount (0 = exact bypass: the inputs
+    /// are returned unchanged and no state is touched). The delay time is
+    /// fixed by the recipe (7.5 ms center, ±3.5 ms quadrature sweep at
+    /// 0.45 Hz) and scales with `sample_rate`, clamped into the buffer.
+    #[inline]
+    pub fn process(&mut self, l: f32, r: f32, mix: u8, sample_rate: f32) -> (f32, f32) {
+        if mix == 0 {
+            // Exact bypass: dry out, no state read or written.
+            return (l, r);
+        }
+        // Advance the free-running LFO; the phase wraps into [0, 1).
+        self.phase += CHORUS_LFO_HZ / sample_rate;
+        if self.phase >= 1.0 {
+            self.phase -= 1.0;
+        }
+        let theta = self.phase * TAU;
+        // The delay line carries the mono mid of the input: the stereo
+        // width comes from the quadrature reads below, not from the feed
+        // (a panned dry image stays intact underneath).
+        self.buf[self.pos] = 0.5 * (l + r);
+        self.pos += 1;
+        if self.pos >= CHORUS_MAX_DELAY {
+            self.pos = 0;
+        }
+        // Delay lengths scale with the sample rate (musical time constant).
+        let scale = sample_rate / 44100.0;
+        let center = (CHORUS_CENTER * scale).clamp(1.0, CHORUS_MAX_DELAY as f32 - 2.0);
+        let depth = CHORUS_DEPTH * scale;
+        // Quadrature reads: the L voice chases sin(theta), the R voice
+        // cos(theta) — a 90° offset, so the wet image is wide. Linear
+        // interpolation between buffer taps keeps the sweep click-free.
+        let wet_l = self.read(center + depth * theta.sin());
+        let wet_r = self.read(center + depth * theta.cos());
+        let w = mix.min(99) as f32 / 99.0;
+        // Same constant-ish dry dip as the reverb: the wet pair adds up to
+        // full scale at mix 99, so the dry path loses up to 35% and the
+        // mix does not jump in loudness.
+        let dry_gain = 1.0 - 0.35 * w;
+        (l * dry_gain + wet_l * w, r * dry_gain + wet_r * w)
+    }
+
+    /// Fractional read `delay` samples behind the write head, linearly
+    /// interpolated between the two surrounding buffer taps.
+    #[inline]
+    fn read(&self, delay: f32) -> f32 {
+        let len = CHORUS_MAX_DELAY as f32;
+        // Clamp into the buffer for any sample rate, then wrap behind the
+        // head: one conditional wrap always suffices (pos < len and
+        // delay < len).
+        let mut rp = self.pos as f32 - delay.clamp(1.0, len - 2.0);
+        if rp < 0.0 {
+            rp += len;
+        }
+        let i0 = rp as usize; // truncation == floor for rp >= 0
+        let frac = rp - i0 as f32;
+        let i1 = (i0 + 1) % CHORUS_MAX_DELAY;
+        self.buf[i0] * (1.0 - frac) + self.buf[i1] * frac
+    }
+}
+
+impl Default for StereoChorus {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,5 +327,54 @@ mod tests {
         // circulating energy by the injection energy, so the peak stays low.
         let peak = outs.iter().cloned().fold(0.0f32, f32::max);
         assert!(peak <= 4.0, "reverb blew up: peak {peak}");
+    }
+
+    #[test]
+    fn chorus_bypass_is_bit_exact_and_touches_no_state() {
+        let mut ch = StereoChorus::new();
+        // Exact dry passthrough at mix 0, for any sample rate.
+        let (l, r) = ch.process(0.7, -0.3, 0, 44100.0);
+        assert_eq!((l, r), (0.7, -0.3));
+        for i in 0..256 {
+            let x = (i as f32) * 0.01;
+            let (l, r) = ch.process(x, -x, 0, 48000.0);
+            assert_eq!((l, r), (x, -x));
+        }
+        // Nothing was written: buffer, write head and LFO phase untouched.
+        assert!(ch.is_clear());
+    }
+
+    #[test]
+    fn chorus_mix_40_widens_the_image_and_stays_bounded() {
+        let mut ch = StereoChorus::new();
+        let rate = 44100.0f32;
+        let secs = 44100usize;
+        let mut outs = vec![0.0f32; secs * 2];
+        // A steady mid-side-free tone: identical on both channels, so any
+        // L != R in the output is pure chorus width.
+        for i in 0..secs {
+            let t = i as f32 / rate;
+            let x = 0.5 * (TAU * 220.0 * t).sin();
+            let (l, r) = ch.process(x, x, 40, rate);
+            outs[i * 2] = l;
+            outs[i * 2 + 1] = r;
+        }
+        assert!(outs.iter().all(|s| s.is_finite()), "chorus produced NaN/Inf");
+        // Stereo width over the sustained window: the quadrature voices
+        // must measurably differ (they share the dry path, so only the wet
+        // terms separate the channels).
+        let a = (0.2 * rate) as usize * 2;
+        let b = (0.9 * rate) as usize * 2;
+        let width: f64 = outs[a..b]
+            .chunks_exact(2)
+            .map(|c| ((c[0] - c[1]) as f64).abs())
+            .sum::<f64>()
+            / ((b - a) / 2) as f64;
+        assert!(width > 1e-3, "chorus did not widen the image: mean |L-R| {width}");
+        // Bounded: dry dip 0.86 + wet 0.40 on a 0.5-scale tone stays well
+        // under full scale — no runaway.
+        let peak = outs.iter().cloned().fold(0.0f32, f32::max);
+        assert!(peak <= 1.3, "chorus blew up: peak {peak}");
+        assert!(peak > 0.05, "chorus silenced the signal: peak {peak}");
     }
 }

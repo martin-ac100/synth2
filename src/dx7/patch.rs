@@ -189,6 +189,13 @@ pub struct Patch {
     /// pass, darkening the tail. `#[serde(default = "default_reverb_damp")]`.
     #[serde(default = "default_reverb_damp")]
     pub reverb_damp: u8,
+    /// Stereo chorus wet mix 0..=99 (0 = bypassed): the engine runs the dry
+    /// pair through the 2-voice quadrature-LFO BBD chorus in
+    /// [`crate::dx7::fx`] BEFORE the reverb and blends wet in by this
+    /// amount. `#[serde(default)]` keeps patches saved before the chorus
+    /// landed loading dry.
+    #[serde(default)]
+    pub chorus_mix: u8,
 }
 
 impl Default for Patch {
@@ -209,6 +216,7 @@ impl Default for Patch {
             reverb_mix: 0,
             reverb_decay: 55,
             reverb_damp: 45,
+            chorus_mix: 0,
         }
     }
 }
@@ -274,6 +282,7 @@ impl Patch {
         self.reverb_mix = self.reverb_mix.min(99);
         self.reverb_decay = self.reverb_decay.min(99);
         self.reverb_damp = self.reverb_damp.min(99);
+        self.chorus_mix = self.chorus_mix.min(99);
         for op in &mut self.operators {
             op.freq_coarse = op.freq_coarse.min(31);
             op.freq_fine = op.freq_fine.min(99);
@@ -322,6 +331,7 @@ pub static PRESETS: LazyLock<Vec<Patch>> = LazyLock::new(|| vec![
         reverb_mix: 0,
         reverb_decay: 55,
         reverb_damp: 45,
+        chorus_mix: 0,
         operators: [
             // OP1 carrier (ratio 1.0)
             OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, output_level: 99, rate1: 72, rate2: 48, rate3: 32, rate4: 52, level1: 71, level2: 54, level3: 37, level4: 14, velocity: 5, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
@@ -350,6 +360,7 @@ pub static PRESETS: LazyLock<Vec<Patch>> = LazyLock::new(|| vec![
         reverb_mix: 0,
         reverb_decay: 55,
         reverb_damp: 45,
+        chorus_mix: 0,
         operators: [
             // OP1 carrier (ratio 1.0)
             OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, output_level: 99, rate1: 85, rate2: 60, rate3: 40, rate4: 65, level1: 77, level2: 59, level3: 41, level4: 21, velocity: 6, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
@@ -376,6 +387,7 @@ pub static PRESETS: LazyLock<Vec<Patch>> = LazyLock::new(|| vec![
         reverb_mix: 0,
         reverb_decay: 55,
         reverb_damp: 45,
+        chorus_mix: 0,
         operators: [
             // OP1 carrier, slow attack
             OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, output_level: 99, rate1: 35, rate2: 30, rate3: 25, rate4: 30, level1: 74, level2: 59, level3: 44, level4: 27, velocity: 2, ams: 1, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
@@ -406,6 +418,7 @@ pub static PRESETS: LazyLock<Vec<Patch>> = LazyLock::new(|| vec![
         reverb_mix: 0,
         reverb_decay: 55,
         reverb_damp: 45,
+        chorus_mix: 0,
         operators: [
             OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, output_level: 99, rate1: 60, rate2: 45, rate3: 35, rate4: 45, level1: 77, level2: 61, level3: 47, level4: 29, velocity: 7, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
             OperatorPatch { freq_coarse: 2, freq_fine: 0, detune: 0, waveform: 1, output_level: 99, rate1: 62, rate2: 50, rate3: 38, rate4: 48, level1: 61, level2: 44, level3: 31, level4: 17, velocity: 5, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
@@ -430,6 +443,7 @@ pub static PRESETS: LazyLock<Vec<Patch>> = LazyLock::new(|| vec![
         reverb_mix: 0,
         reverb_decay: 55,
         reverb_damp: 45,
+        chorus_mix: 0,
         operators: [
             OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, output_level: 99, rate1: 90, rate2: 50, rate3: 30, rate4: 45, level1: 74, level2: 54, level3: 34, level4: 14, velocity: 6, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
             OperatorPatch { freq_coarse: 5, freq_fine: 0, detune: 0, waveform: 1, output_level: 99, rate1: 92, rate2: 65, rate3: 45, rate4: 55, level1: 59, level2: 39, level3: 24, level4: 11, velocity: 4, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
@@ -459,6 +473,7 @@ pub static PRESETS: LazyLock<Vec<Patch>> = LazyLock::new(|| vec![
         reverb_mix: 0,
         reverb_decay: 55,
         reverb_damp: 45,
+        chorus_mix: 0,
         operators: [
             // OP1: 16' sub-octave (ratio 0.5) — cathedral weight
             OperatorPatch { freq_coarse: 0, freq_fine: 0, detune: 0, waveform: 1, output_level: 99, rate1: 82, rate2: 30, rate3: 30, rate4: 58, level1: 71, level2: 71, level3: 71, level4: 0, velocity: 3, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },
@@ -495,6 +510,7 @@ pub static PRESETS: LazyLock<Vec<Patch>> = LazyLock::new(|| vec![
         reverb_mix: 0,
         reverb_decay: 55,
         reverb_damp: 45,
+        chorus_mix: 0,
         operators: [
             // OP1 carrier 1x: the body
             OperatorPatch { freq_coarse: 1, freq_fine: 0, detune: 0, waveform: 1, output_level: 99, rate1: 78, rate2: 52, rate3: 40, rate4: 46, level1: 79, level2: 61, level3: 55, level4: 0, velocity: 6, ams: 0, rate_scaling: 0, kls_breakpoint: 0, kls_left_depth: 0, kls_right_depth: 0, kls_left_curve: 0, kls_right_curve: 0 },

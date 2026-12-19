@@ -7,9 +7,10 @@
 //! gains are computed, then gains are linearly interpolated across the block.
 //! Carriers are summed and scaled (`0.35 / sqrt(carrier_count)` per-voice
 //! normalization for headroom). The raw stereo sum then runs through the
-//! room reverb (a zero-allocation 4-channel Hadamard FDN, `dx7/fx.rs`),
-//! followed by the master volume taper, the soft saturator and the
-//! per-channel DC blocker, so reverb tails stay soft-limited and DC-free.
+//! stereo chorus (a zero-allocation 2-voice quadrature-LFO BBD,
+//! `dx7/fx.rs`), the room reverb (a zero-allocation 4-channel Hadamard
+//! FDN, `dx7/fx.rs`), the master volume taper, the soft saturator and the
+//! per-channel DC blocker, so effect tails stay soft-limited and DC-free.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,7 +20,7 @@ use crate::dx7::operator::{
     compute_outlevel, level_gain, lfo_pmd_to_cents, scale_level, scale_rate, DexedEnvelope,
     LfoState, OperatorState, WaveTables, BLOCK_SAMPLES,
 };
-use crate::dx7::fx::FdnReverb;
+use crate::dx7::fx::{FdnReverb, StereoChorus};
 use crate::dx7::patch::{Patch, POLYPHONY};
 
 /// FM modulation depth in cycles of the modulator. The dexed reference adds
@@ -416,6 +417,13 @@ pub struct Engine {
     reverb_mix: AtomicU8,
     reverb_decay: AtomicU8,
     reverb_damp: AtomicU8,
+    /// Stereo chorus: zero-allocation 2-voice quadrature-LFO BBD chorus
+    /// (dx7/fx.rs). Runs on the raw stereo sum right BEFORE the room
+    /// reverb, so the reverb hears the widened image; `mix == 0` bypasses
+    /// it bit-exactly.
+    chorus: StereoChorus,
+    /// Chorus mix mirror for the audio thread (same AtomicU8 pattern).
+    chorus_mix: AtomicU8,
     /// Sample rate of the current render (used at note-on for envelope scaling).
     sample_rate: f32,
     /// Per-block scratch owned by the engine (no allocation per callback).
@@ -464,6 +472,7 @@ impl Engine {
             patch.reverb_decay.min(99),
             patch.reverb_damp.min(99),
         );
+        let cho_mix = patch.chorus_mix.min(99);
         let shared = Arc::new(Mutex::new(Arc::new(patch)));
         Self {
             voices: (0..POLYPHONY).map(|_| Voice::new()).collect(),
@@ -476,6 +485,8 @@ impl Engine {
             reverb_mix: AtomicU8::new(rev_mix),
             reverb_decay: AtomicU8::new(rev_decay),
             reverb_damp: AtomicU8::new(rev_damp),
+            chorus: StereoChorus::new(),
+            chorus_mix: AtomicU8::new(cho_mix),
             sample_rate: 44100.0,
             scratch: Vec::new(),
             dc: [[0.0; 2]; 2],
@@ -495,6 +506,8 @@ impl Engine {
         self.reverb_mix.store(p.reverb_mix.min(99), Ordering::Relaxed);
         self.reverb_decay.store(p.reverb_decay.min(99), Ordering::Relaxed);
         self.reverb_damp.store(p.reverb_damp.min(99), Ordering::Relaxed);
+        // And for the chorus mix.
+        self.chorus_mix.store(p.chorus_mix.min(99), Ordering::Relaxed);
         *self.shared_patch.lock().unwrap() = p.clone();
     }
 
@@ -677,6 +690,7 @@ impl Engine {
         let rev_mix = self.reverb_mix.load(Ordering::Relaxed);
         let rev_decay = self.reverb_decay.load(Ordering::Relaxed);
         let rev_damp = self.reverb_damp.load(Ordering::Relaxed);
+        let cho_mix = self.chorus_mix.load(Ordering::Relaxed);
         for s in out.iter_mut() {
             *s = 0.0;
         }
@@ -716,15 +730,22 @@ impl Engine {
                     out[(pos + i) * 2 + 1] += scratch[i] * (1.0 + pan);
                 }
             }
-            // Room reverb, master volume, soft saturator and per-channel
-            // DC blocker: the reverb runs on the raw stereo sum BEFORE the
-            // volume ramp, the saturator and the DC blocker, so the tail
-            // stays soft-limited and DC-free. mix == 0 bypasses the FDN
-            // bit-exactly (the dry pair passes through untouched).
+            // Stereo chorus, room reverb, master volume, soft saturator and
+            // per-channel DC blocker: the chorus widens the raw stereo sum
+            // first, the reverb then hears the widened image, and both run
+            // BEFORE the volume ramp, the saturator and the DC blocker, so
+            // tails stay soft-limited and DC-free. mix == 0 bypasses each
+            // effect bit-exactly (the dry pair passes through untouched).
             for i in 0..n {
-                let (rl, rr) = self.reverb.process(
+                let (cl, cr) = self.chorus.process(
                     out[(pos + i) * 2],
                     out[(pos + i) * 2 + 1],
+                    cho_mix,
+                    sample_rate,
+                );
+                let (rl, rr) = self.reverb.process(
+                    cl,
+                    cr,
                     rev_mix,
                     rev_decay,
                     rev_damp,
@@ -1338,5 +1359,63 @@ mod tests {
         assert!(mean.abs() < 0.01, "tail has a DC offset: {mean}");
         let peak = tail.iter().cloned().fold(0.0f32, f32::max);
         assert!(peak <= 1.0, "tail exceeds full scale: {peak}");
+    }
+
+    #[test]
+    fn chorus_mix_zero_renders_bit_identical_to_dry() {
+        // audible_patch() carries the serde default: chorus_mix 0 is the
+        // chorus bypass — the dry pair passes through untouched and no
+        // state is read or written, so the render is bit-identical to a
+        // pre-chorus engine. (The golden checksum test in tests/render.rs
+        // pins that globally for the neutral path.)
+        let mut e = Engine::new(audible_patch());
+        e.note_on(60, 100);
+        let mut buf = vec![0.0f32; 4410 * 2];
+        e.render(&mut buf, 44100.0);
+        assert!(buf.iter().any(|&s| s != 0.0), "dry render silent");
+        // The bypass must leave the chorus untouched: buffer, write head
+        // and LFO phase all still zero.
+        assert!(e.chorus.is_clear());
+        // Sanity: the knob is wired — an active-chorus render of the same
+        // patch differs from the dry one.
+        let mut p2 = audible_patch();
+        p2.chorus_mix = 99;
+        let mut e2 = Engine::new(p2);
+        e2.note_on(60, 100);
+        let mut buf2 = vec![0.0f32; 4410 * 2];
+        e2.render(&mut buf2, 44100.0);
+        assert_ne!(buf, buf2, "chorus_mix had no effect on the render");
+    }
+
+    #[test]
+    fn chorus_mix_40_creates_measurable_stereo_width() {
+        // A single centered note: the engine's pitch-anchored pan puts it
+        // at pan 0, so the dry render is bit-mono (L == R sample for
+        // sample). Chorus 40 reads the delay line through a quadrature
+        // sine pair (sin / cos of one 0.45 Hz LFO), so the channels
+        // separate — measurable width, strictly finite and bounded.
+        let mut p = audible_patch();
+        p.chorus_mix = 40;
+        let mut e = Engine::new(p);
+        e.note_on(60, 100);
+        let mut buf = vec![0.0f32; 44100 * 2]; // 1 s
+        e.render(&mut buf, 44100.0);
+        assert!(buf.iter().all(|s| s.is_finite()), "chorus render has NaN/Inf");
+        // Width over the 0.2..0.9 s window (mean |L - R|).
+        let a = ((0.2 * 44100.0) as usize) * 2;
+        let b = ((0.9 * 44100.0) as usize) * 2;
+        let width: f64 = buf[a..b]
+            .chunks_exact(2)
+            .map(|c| ((c[0] - c[1]) as f64).abs())
+            .sum::<f64>()
+            / ((b - a) / 2) as f64;
+        assert!(
+            width > 1e-4,
+            "chorus did not widen the image: mean |L-R| {width}"
+        );
+        // Bounded: tanh + DC blocker keep the render at or under full
+        // scale (the dry dip leaves headroom for the wet pair).
+        let peak = buf.iter().cloned().fold(0.0f32, f32::max);
+        assert!(peak <= 1.05, "chorus render exceeds full scale: {peak}");
     }
 }

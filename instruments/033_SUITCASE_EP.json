@@ -152,5 +152,6 @@
   "osc_key_sync": true,
   "reverb_mix": 0,
   "reverb_decay": 55,
-  "reverb_damp": 45
+  "reverb_damp": 45,
+  "chorus_mix": 26
 }
