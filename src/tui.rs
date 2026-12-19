@@ -2,8 +2,9 @@
 //! server (synth2-server).
 //!
 //! Layout: header strip (banner, patch, voices/events, device), an operator
-//! bank with envelope sparklines, the algorithm matrix, a field editor, an
-//! envelope graph, the LFO panel and a help footer. All editing is keyboard-
+//! bank with envelope sparklines, the algorithm matrix (readable signal
+//! chains), a field editor, an envelope graph, the Voice/FX panel (LFO +
+//! reverb/chorus/key-sync) and a help footer. All editing is keyboard-
 //! and mouse-driven and applies live to ringing notes; every command is an
 //! HTTP call to the server — this process owns no audio or MIDI state.
 
@@ -18,7 +19,10 @@ use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Widget, Wrap};
 use ratatui::Frame;
 
 use crate::client::Client;
-use crate::edit::{field_get, field_set, lfo_get, lfo_set, sanitize_name, OP_FIELDS, LFO_FIELDS, LFO_WAVE_NAMES};
+use crate::edit::{
+    field_get, field_set, sanitize_name, voice_field, voice_get, voice_set, FX_KEYS,
+    LFO_FIELDS, LFO_WAVE_NAMES, OP_FIELDS,
+};
 use crate::dx7::algorithm::ALGORITHMS;
 use crate::dx7::bank::{factory_bank, GROUPS};
 use crate::dx7::operator::EgTargets;
@@ -211,7 +215,11 @@ fn compute_layout(area: Rect, lfo_mode: bool) -> UiLayout {
         width: edit_block.width.saturating_sub(2),
         height: edit_block.height.saturating_sub(2),
     };
-    let n_fields = if lfo_mode { LFO_FIELDS.len() } else { OP_FIELDS.len() };
+    let n_fields = if lfo_mode {
+        crate::edit::voice_field_count()
+    } else {
+        OP_FIELDS.len()
+    };
     let edit_rows: Vec<Rect> = (0..n_fields)
         .map(|i| {
             Rect {
@@ -230,7 +238,7 @@ fn compute_layout(area: Rect, lfo_mode: bool) -> UiLayout {
         width: lfo_block.width.saturating_sub(2),
         height: lfo_block.height.saturating_sub(2),
     };
-    let lfo_rows: Vec<Rect> = (0..LFO_FIELDS.len())
+    let lfo_rows: Vec<Rect> = (0..crate::edit::voice_field_count())
         .map(|i| {
             Rect {
                 x: lfo_inner.x,
@@ -499,7 +507,7 @@ impl App {
                     self.sel_lfo = 0;
                 }
                 self.message = if self.lfo_mode {
-                    "LFO edit — arrows adjust".into()
+                    "Voice/FX edit — arrows adjust".into()
                 } else {
                     "operator edit".into()
                 };
@@ -701,9 +709,9 @@ impl App {
 
     /// Hover-aware scroll wheel: the panel under the cursor decides what the
     /// wheel edits — over the operator bank it cycles the selected operator,
-    /// over the algorithm panel it steps the algorithm, over the LFO panel it
-    /// moves the LFO selection, and over the field editor (or anywhere else)
-    /// it scrubs the selected field's value (Shift = ±5).
+    /// over the algorithm panel it steps the algorithm, over the Voice/FX
+    /// panel it moves the voice selection, and over the field editor (or
+    /// anywhere else) it scrubs the selected field's value (Shift = ±5).
     fn wheel(&mut self, pos: (i16, i16), layout: &UiLayout, dir: i32, mods: KeyModifiers) {
         let p = ratatui::layout::Position::new(pos.0 as u16, pos.1 as u16);
         if layout.ops.contains(p) {
@@ -714,8 +722,10 @@ impl App {
             self.algo(dir);
         } else if layout.lfo.contains(p) {
             self.lfo_mode = true;
-            self.sel_lfo = (self.sel_lfo as i32 + dir).rem_euclid(LFO_FIELDS.len() as i32) as usize;
-            self.message = format!("lfo field {}", self.sel_lfo + 1);
+            let n = crate::edit::voice_field_count() as i32;
+            self.sel_lfo = (self.sel_lfo as i32 + dir).rem_euclid(n) as usize;
+            let (label, _, _) = voice_field(self.sel_lfo);
+            self.message = format!("{label}");
         } else {
             let step = if mods.contains(KeyModifiers::SHIFT) { 5 } else { 1 };
             self.adjust(dir * step);
@@ -730,7 +740,7 @@ impl App {
     fn mouse_select(&mut self, pos: (i16, i16), layout: &UiLayout) {
         let p = ratatui::layout::Position::new(pos.0 as u16, pos.1 as u16);
         if layout.edit.contains(p) {
-            let count = if self.lfo_mode { LFO_FIELDS.len() } else { OP_FIELDS.len() };
+            let count = self.field_count();
             let sel = if self.lfo_mode { self.sel_lfo } else { self.sel_field };
             let first = edit_scroll_first(layout.edit.height, sel, count);
             let inner_y = layout.edit.y + 1;
@@ -753,7 +763,7 @@ impl App {
             for (i, row) in layout.lfo_rows.iter().enumerate() {
                 if row.contains(p) {
                     self.lfo_mode = true;
-                    self.sel_lfo = i.min(LFO_FIELDS.len() - 1);
+                    self.sel_lfo = i.min(crate::edit::voice_field_count() - 1);
                     return;
                 }
             }
@@ -772,21 +782,33 @@ impl App {
     /// Per-frame housekeeping (audition is now server-side).
     pub fn tick(&mut self) {}
 
-    /// Number of fields in the current mode.
+    /// Number of fields in the current mode (voice mode spans LFO + FX).
     fn field_count(&self) -> usize {
-        if self.lfo_mode { LFO_FIELDS.len() } else { OP_FIELDS.len() }
+        if self.lfo_mode {
+            crate::edit::voice_field_count()
+        } else {
+            OP_FIELDS.len()
+        }
     }
 
     /// Adjust the selected field by `delta` and apply live. The local patch
     /// is updated optimistically so the UI never lags behind the server.
     fn adjust(&mut self, delta: i32) {
         if self.lfo_mode {
-            let (_, lo, hi) = LFO_FIELDS[self.sel_lfo.min(LFO_FIELDS.len() - 1)];
-            let v = (lfo_get(&self.patch, self.sel_lfo) + delta).clamp(lo, hi);
-            if v != lfo_get(&self.patch, self.sel_lfo) {
-                lfo_set(&mut self.patch, self.sel_lfo, v);
-                let _ = self.client.lfo(self.sel_lfo, v);
-                self.message = format!("lfo {}", v);
+            let i = self.sel_lfo.min(crate::edit::voice_field_count() - 1);
+            let (label, lo, hi) = voice_field(i);
+            let v = (voice_get(&self.patch, i) + delta).clamp(lo, hi);
+            if v != voice_get(&self.patch, i) {
+                voice_set(&mut self.patch, i, v);
+                if i < LFO_FIELDS.len() {
+                    let _ = self.client.lfo(i, v);
+                } else {
+                    // Voice-level FX fields ride POST /api/patch under their
+                    // own JSON keys (see edit::FX_KEYS).
+                    let key = FX_KEYS[i - LFO_FIELDS.len()];
+                    let _ = self.client.patch(&serde_json::json!({ key: v }));
+                }
+                self.message = format!("{label} {v}");
             }
         } else {
             let (_, lo, hi) = OP_FIELDS[self.sel_field.min(OP_FIELDS.len() - 1)];
@@ -1291,7 +1313,7 @@ fn draw_algorithm(f: &mut Frame, area: Rect, patch: &Patch) {
 
 fn draw_editor(app: &App, f: &mut Frame, area: Rect, _rows: &[Rect]) {
     let title = if app.lfo_mode {
-        "EDIT · LFO".to_string()
+        "EDIT · VOICE".to_string()
     } else {
         format!(
             "EDIT · OP{} {}",
@@ -1299,16 +1321,20 @@ fn draw_editor(app: &App, f: &mut Frame, area: Rect, _rows: &[Rect]) {
             waveform_name_of(app.patch.operators[app.sel_op.min(5)].waveform)
         )
     };
-    let fields = if app.lfo_mode { LFO_FIELDS.as_slice() } else { OP_FIELDS.as_slice() };
     let sel = if app.lfo_mode { app.sel_lfo } else { app.sel_field };
-    let first = edit_scroll_first(area.height, sel, fields.len());
+    let n = app.field_count();
+    let first = edit_scroll_first(area.height, sel, n);
     let visible = area.height.saturating_sub(2) as usize;
-    let last = (first + visible).min(fields.len());
+    let last = (first + visible).min(n);
     let mut lines: Vec<Line> = Vec::with_capacity(last - first);
     for i in first..last {
-        let &(label, lo, hi) = &fields[i];
+        let (label, lo, hi) = if app.lfo_mode {
+            voice_field(i)
+        } else {
+            OP_FIELDS[i]
+        };
         let val = if app.lfo_mode {
-            lfo_get(&app.patch, i)
+            voice_get(&app.patch, i)
         } else {
             field_get(&app.patch.operators[app.sel_op.min(5)], i)
         };
@@ -1326,6 +1352,9 @@ fn draw_editor(app: &App, f: &mut Frame, area: Rect, _rows: &[Rect]) {
             match i {
                 0 => format!("{:.2}Hz", crate::dx7::operator::lfo_speed_to_hz(val as u8)),
                 4 => LFO_WAVE_NAMES[val.clamp(0, 5) as usize].to_string(),
+                i if i >= LFO_FIELDS.len() + 4 => {
+                    if val != 0 { "on".to_string() } else { "off".to_string() }
+                }
                 _ => String::new(),
             }
         } else {
@@ -1439,16 +1468,20 @@ fn draw_eg(app: &App, f: &mut Frame, area: Rect) {
     f.render_widget(EgGraph { targets: &targets }, inner);
 }
 
+/// The Voice & FX section: LFO fields first, then the voice-level FX fields
+/// (reverb, chorus, osc key sync). One selection walks the whole list; the
+/// arrow keys in voice mode (or the wheel over this panel) drive it.
 fn draw_voice_lfo(app: &App, f: &mut Frame, area: Rect, _rows: &[Rect]) {
     let patch = &app.patch;
     let sel = app.sel_lfo;
-    let first = edit_scroll_first(area.height, sel, LFO_FIELDS.len());
+    let n = crate::edit::voice_field_count();
+    let first = edit_scroll_first(area.height, sel, n);
     let visible = area.height.saturating_sub(2) as usize;
-    let last = (first + visible).min(LFO_FIELDS.len());
+    let last = (first + visible).min(n);
     let mut lines: Vec<Line> = Vec::with_capacity(last - first);
     for i in first..last {
-        let (label, lo, hi) = LFO_FIELDS[i];
-        let val = lfo_get(patch, i);
+        let (label, lo, hi) = voice_field(i);
+        let val = voice_get(patch, i);
         let selected = app.lfo_mode && app.sel_lfo == i;
         let style = if selected {
             Style::new().bg(SEL).fg(ACCENT).add_modifier(Modifier::BOLD)
@@ -1458,23 +1491,26 @@ fn draw_voice_lfo(app: &App, f: &mut Frame, area: Rect, _rows: &[Rect]) {
         let detail = match i {
             0 => format!("{:.1} Hz", crate::dx7::operator::lfo_speed_to_hz(val as u8)),
             4 => LFO_WAVE_NAMES[val.clamp(0, 5) as usize].to_string(),
+            i if i == LFO_FIELDS.len() + 4 => {
+                if val != 0 { "on".to_string() } else { "off".to_string() }
+            }
             _ => String::new(),
         };
         let mut spans = vec![
-            Span::styled(format!(" {:<9}", label), style),
+            Span::styled(format!(" {:<12}", label), style),
             Span::styled(format!("{:>3}", val), Style::new().fg(ACCENT2).bg(if selected { SEL } else { PANEL })),
-            Span::styled(format!(" {:>3}", hi), Style::new().fg(DIM).bg(if selected { SEL } else { PANEL })),
+            Span::styled(format!(" {:>2}", hi), Style::new().fg(DIM).bg(if selected { SEL } else { PANEL })),
             value_gauge(val, lo, hi),
         ];
         // The detail column only appears when the panel is wide enough —
         // the gauge already conveys the value.
         let inner_w = area.width.saturating_sub(2) as i32;
-        if !detail.is_empty() && inner_w >= 26 + detail.chars().count() as i32 + 1 {
+        if !detail.is_empty() && inner_w >= 28 + detail.chars().count() as i32 + 1 {
             spans.push(Span::styled(format!("  {detail}"), style.fg(DIM)));
         }
         lines.push(Line::from(spans));
     }
-    let block = panel("VOICE / LFO");
+    let block = panel("VOICE / FX");
     let inner = block.inner(area);
     f.render_widget(block, area);
     f.render_widget(
@@ -1484,7 +1520,7 @@ fn draw_voice_lfo(app: &App, f: &mut Frame, area: Rect, _rows: &[Rect]) {
 }
 
 fn draw_footer(app: &App, f: &mut Frame, area: Rect) {
-    let help = "1-6 op · Tab field · ←→↑↓ edit · [ ] alg · f/F fb · l lfo · +/- vol · g/G grp · ,. preset · s/o save/load · r aud · zxcvbnm notes · Space sus · ⇧C/V copy/paste · ⇧M mute · ⇧N rename · ⇧B bank · ! panic · q quit";
+    let help = "1-6 op · Tab field · ←→↑↓ edit · [ ] alg · f/F fb · l voice/fx · +/- vol · g/G grp · ,. preset · s/o save/load · r aud · zxcvbnm notes · Space sus · ⇧C/V copy/paste · ⇧M mute · ⇧N rename · ⇧B bank · ! panic · q quit";
     let [help_area, msg_area] = Layout::horizontal([Constraint::Min(20), Constraint::Length(44)])
         .areas(area);
     f.render_widget(
@@ -1710,18 +1746,24 @@ mod tests {
     }
 
     #[test]
-    fn lfo_mode_cycles_five_fields() {
+    fn voice_mode_cycles_lfo_then_fx_fields() {
         let mut app = offline_app();
         app.handle_key(KeyCode::Char('l'), KeyModifiers::NONE);
         assert!(app.lfo_mode);
-        app.sel_lfo = 4;
+        // Five LFO fields followed by five voice-level FX fields.
+        let n = crate::edit::voice_field_count();
+        assert_eq!(n, 10);
+        // Forward wraps from the last FX field back to the first LFO field.
+        app.sel_lfo = n - 1;
+        app.handle_key(KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(app.sel_lfo, 0);
+        // Backward wraps from the first LFO field to the last FX field.
         app.handle_key(KeyCode::Tab, KeyModifiers::SHIFT);
-        assert_eq!(app.sel_lfo, 3);
+        assert_eq!(app.sel_lfo, n - 1);
+        // Plain cycling crosses the LFO -> FX boundary at field 5.
+        app.sel_lfo = 4;
         app.handle_key(KeyCode::Tab, KeyModifiers::NONE);
-        app.handle_key(KeyCode::Tab, KeyModifiers::NONE);
-        app.handle_key(KeyCode::Tab, KeyModifiers::NONE);
-        app.handle_key(KeyCode::Tab, KeyModifiers::NONE);
-        assert_eq!(app.sel_lfo, 2); // wrapped 3->4->0->1->2
+        assert_eq!(app.sel_lfo, 5);
     }
 
     #[test]
@@ -1820,6 +1862,49 @@ mod tests {
         // Arrows now adjust LFO fields, not operator fields.
         app.handle_key(KeyCode::Right, KeyModifiers::NONE);
         assert_eq!(app.patch.lfo_speed, 31);
+    }
+
+    #[test]
+    fn voice_mode_edits_fx_fields() {
+        let mut app = offline_app();
+        app.handle_key(KeyCode::Char('l'), KeyModifiers::NONE);
+        assert!(app.lfo_mode);
+        // The voice list spans LFO + FX: field 5 is Reverb Mix.
+        app.sel_lfo = LFO_FIELDS.len();
+        let v0 = app.patch.reverb_mix;
+        app.handle_key(KeyCode::Right, KeyModifiers::NONE);
+        assert_eq!(app.patch.reverb_mix, v0 + 1);
+        assert_eq!(app.message, format!("Reverb Mix {}", v0 + 1));
+        // The last voice field is Osc Key Sync (0/1): off -> on, clamped.
+        app.patch.osc_key_sync = false;
+        app.sel_lfo = crate::edit::voice_field_count() - 1;
+        for _ in 0..4 {
+            app.handle_key(KeyCode::Right, KeyModifiers::NONE);
+        }
+        assert!(app.patch.osc_key_sync);
+        assert_eq!(app.message, "Osc Key Sync 1");
+    }
+
+    #[test]
+    fn output_level_and_fixed_freq_edit_via_op_fields() {
+        let mut app = offline_app();
+        app.sel_op = 0;
+        // Field 20: Output Level — optimistic local edit + clamp at 99.
+        app.sel_field = 20;
+        app.patch.operators[0].output_level = 98;
+        for _ in 0..4 {
+            app.handle_key(KeyCode::Right, KeyModifiers::NONE);
+        }
+        assert_eq!(app.patch.operators[0].output_level, 99);
+        // Field 21: Fixed Freq — clamps at 10 kHz, 0 stays ratio mode.
+        app.sel_field = 21;
+        app.patch.operators[0].fixed_freq_hz = 9999.0;
+        for _ in 0..3 {
+            app.handle_key(KeyCode::Right, KeyModifiers::NONE);
+        }
+        assert_eq!(app.patch.operators[0].fixed_freq_hz, 10000.0);
+        app.handle_key(KeyCode::Left, KeyModifiers::NONE);
+        assert_eq!(app.patch.operators[0].fixed_freq_hz, 9999.0);
     }
 
     #[test]

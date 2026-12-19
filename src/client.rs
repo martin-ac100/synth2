@@ -60,7 +60,8 @@ impl Client {
         self.get("/api/bank")
     }
 
-    /// Apply a partial patch (any of name/algorithm/feedback/volume/lfo.*).
+    /// Apply a partial patch (any of name/algorithm/feedback/volume/lfo.*,
+    /// reverb_*/chorus_mix/osc_key_sync, peg_rates/peg_levels).
     pub fn patch(&self, body: &Value) -> Option<Value> {
         self.post("/api/patch", body)
     }

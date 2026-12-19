@@ -170,7 +170,7 @@ async fn api_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
 /// POST /api/patch — apply a partial patch. Fields absent from the body are
 /// left unchanged. Applied to the CURRENT patch (which is also what the GUI
 /// polls).
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct PatchPatchRequest {
     name: Option<String>,
     algorithm: Option<u8>,
@@ -184,6 +184,10 @@ struct PatchPatchRequest {
     reverb_mix: Option<u8>,
     reverb_decay: Option<u8>,
     reverb_damp: Option<u8>,
+    chorus_mix: Option<u8>,
+    osc_key_sync: Option<bool>,
+    peg_rates: Option<[u8; 4]>,
+    peg_levels: Option<[u8; 4]>,
 }
 
 async fn api_patch(
@@ -228,6 +232,18 @@ async fn api_patch(
     if let Some(v) = body.reverb_damp {
         patch.reverb_damp = v;
     }
+    if let Some(v) = body.chorus_mix {
+        patch.chorus_mix = v;
+    }
+    if let Some(v) = body.osc_key_sync {
+        patch.osc_key_sync = v;
+    }
+    if let Some(v) = body.peg_rates {
+        patch.peg_rates = v;
+    }
+    if let Some(v) = body.peg_levels {
+        patch.peg_levels = v;
+    }
     patch.sanitize();
     eng.apply_patch(patch.clone());
     drop(eng);
@@ -236,7 +252,8 @@ async fn api_patch(
 }
 
 /// POST /api/operator — set one operator field. `field` accepts either the
-/// numeric index (0..=19) or a name ("freq_coarse", "level2", "kls_bp", ...).
+/// numeric index (0..=21) or a name ("freq_coarse", "level2", "kls_bp",
+/// "output_level", "fixed_freq_hz", ...).
 #[derive(Deserialize)]
 struct OperatorEditRequest {
     op: usize,
@@ -271,6 +288,8 @@ fn operator_field_index(field: &Value) -> Option<usize> {
             "kls_right_depth" | "kls_rd" => Some(17),
             "kls_left_curve" | "kls_lc" => Some(18),
             "kls_right_curve" | "kls_rc" => Some(19),
+            "output_level" | "out" => Some(20),
+            "fixed_freq_hz" | "fixed_freq" => Some(21),
             _ => None,
         },
         _ => None,
@@ -283,10 +302,10 @@ async fn api_operator(
 ) -> Response {
     let field = body.field.and_then(|f| operator_field_index(&f)).or(body.field_idx);
     let Some(field) = field else {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "field: unknown (numeric 0..=19 or name)" }))).into_response();
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": format!("field: unknown (numeric 0..={} or name)", crate::edit::OP_FIELDS.len() - 1) }))).into_response();
     };
     if field >= crate::edit::OP_FIELDS.len() {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "field: must be 0..=19" }))).into_response();
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": format!("field: must be 0..={}", crate::edit::OP_FIELDS.len() - 1) }))).into_response();
     }
     if body.op >= crate::dx7::patch::NUM_OPS {
         return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "op: must be 0..=5" }))).into_response();
@@ -798,5 +817,83 @@ mod tests {
         for p in presets {
             assert!(p["group"].is_string(), "preset {} lacks a group", p["name"]);
         }
+    }
+
+    #[test]
+    fn operator_field_index_covers_the_new_fields() {
+        // Numeric indices pass through; the new fields answer to both their
+        // full names and their short aliases.
+        assert_eq!(operator_field_index(&json!(0)), Some(0));
+        assert_eq!(operator_field_index(&json!(21)), Some(21));
+        assert_eq!(operator_field_index(&json!("output_level")), Some(20));
+        assert_eq!(operator_field_index(&json!("out")), Some(20));
+        assert_eq!(operator_field_index(&json!("fixed_freq_hz")), Some(21));
+        assert_eq!(operator_field_index(&json!("fixed_freq")), Some(21));
+        assert_eq!(operator_field_index(&json!("nonsense")), None);
+        assert_eq!(operator_field_index(&json!(true)), None);
+    }
+
+    #[tokio::test]
+    async fn api_operator_sets_output_level_and_fixed_freq() {
+        let state = test_state(std::env::temp_dir().join("synth2_op_unused"));
+        // Output level by name.
+        let req = OperatorEditRequest {
+            op: 0,
+            field: Some(json!("output_level")),
+            field_idx: None,
+            value: 76,
+        };
+        let resp = api_operator(State(state.clone()), Json(req)).await.into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = body_json(resp).await;
+        assert_eq!(v["patch"]["operators"][0]["output_level"], json!(76));
+        // Fixed frequency by numeric index, then verified through sanitize().
+        let req = OperatorEditRequest {
+            op: 2,
+            field: None,
+            field_idx: Some(21),
+            value: 110,
+        };
+        let resp = api_operator(State(state.clone()), Json(req)).await.into_response();
+        let v = body_json(resp).await;
+        assert_eq!(v["patch"]["operators"][2]["fixed_freq_hz"], json!(110.0));
+        // Out-of-range field index is rejected, not silently clamped.
+        let req = OperatorEditRequest {
+            op: 0,
+            field: None,
+            field_idx: Some(crate::edit::OP_FIELDS.len()),
+            value: 1,
+        };
+        let resp = api_operator(State(state.clone()), Json(req)).await.into_response();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn api_patch_accepts_fx_sync_and_peg_fields() {
+        let state = test_state(std::env::temp_dir().join("synth2_patch_unused"));
+        let req = PatchPatchRequest {
+            chorus_mix: Some(30),
+            osc_key_sync: Some(false),
+            peg_rates: Some([96, 78, 99, 99]),
+            peg_levels: Some([51, 50, 50, 50]),
+            reverb_damp: Some(60),
+            ..Default::default()
+        };
+        let resp = api_patch(State(state.clone()), Json(req)).await.into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = body_json(resp).await;
+        let p = &v["patch"];
+        assert_eq!(p["chorus_mix"], json!(30));
+        assert_eq!(p["osc_key_sync"], json!(false));
+        assert_eq!(p["reverb_damp"], json!(60));
+        assert_eq!(p["peg_rates"], json!([96, 78, 99, 99]));
+        assert_eq!(p["peg_levels"], json!([51, 50, 50, 50]));
+        // The engine sees the same values on the shared patch.
+        let eng = state.engine.lock().unwrap();
+        let cur = eng.current_patch();
+        assert_eq!(cur.chorus_mix, 30);
+        assert!(!cur.osc_key_sync);
+        assert_eq!(cur.peg_rates, [96, 78, 99, 99]);
+        assert_eq!(cur.peg_levels, [51, 50, 50, 50]);
     }
 }

@@ -19,7 +19,7 @@ to ringing notes.
   operator inspector, bend/mod wheels, sustain toggle and a C3–B4 keyboard
   with velocity by strike height
 - Terminal UI (ratatui): operator list with level sparklines, envelope graph,
-  algorithm matrix, LFO panel, bank browser and full keyboard/mouse control
+  algorithm matrix, Voice/FX panel, bank browser and full keyboard/mouse control
 - MIDI input over midir (hardware ports plus an optional virtual `synth2`
   port on Unix), including note on/off, pitch bend, all-notes-off and program
   change → preset
@@ -132,7 +132,8 @@ synth2-server --export-bank [DIR]        # default DIR: instruments
   - `e` / `t` — jump to the envelope fields (Rate 1 ⇄ Level 1) / Freq Coarse
   - `[`/`]` — previous / next algorithm (0..=31)
   - `f`/`F` — feedback −1 / +1 (0..=7)
-  - `l` — toggle LFO edit mode (arrows then adjust LFO fields)
+  - `l` — toggle Voice/FX edit mode (arrows then adjust LFO fields,
+    then reverb mix/decay/damp, chorus mix and osc key sync)
   - `+`/`=` and `-` — volume +5 / −5 (0..=99)
   - `,` / `.` — previous / next bank instrument; `g` / `G` — previous / next
     group
@@ -143,9 +144,9 @@ synth2-server --export-bank [DIR]        # default DIR: instruments
   - `Shift+M` — mute / unmute the selected operator
   - `Shift+N` — rename prompt; `s` — save prompt; `o` — load prompt
     (type name, Enter to confirm, Esc to cancel)
-  - `Esc` — exit LFO edit mode / ready
+  - `Esc` — exit Voice/FX edit mode / ready
 - Mouse:
-  - Left-click on an operator row / field row (in the edit or LFO panels)
+  - Left-click on an operator row / field row (in the edit or Voice/FX panels)
     selects it
   - Drag left/right adjusts the selected value (Shift = ×5 step)
   - Scroll wheel up/down adjusts the selected value (Shift = ×5 step)
@@ -179,8 +180,8 @@ synth2-server --export-bank [DIR]        # default DIR: instruments
 | GET    | `/app.js`         | Serve GUI JavaScript                        |
 | GET    | `/api/state`      | Full state snapshot (patch, voices, events, presets…) |
 | GET    | `/api/status`     | Compact status payload                      |
-| POST   | `/api/patch`      | Apply a partial patch (name/algorithm/feedback/volume/LFO…) |
-| POST   | `/api/operator`   | Set one operator field (op 0..=5, field 0..=19 or name) |
+| POST   | `/api/patch`      | Apply a partial patch (name/algorithm/feedback/volume/LFO/reverb/chorus/PEG…) |
+| POST   | `/api/operator`   | Set one operator field (op 0..=5, field 0..=21 or name) |
 | POST   | `/api/lfo`        | Set one LFO field (field 0..=4)             |
 | POST   | `/api/preset`     | Load built-in bank instrument by index      |
 | POST   | `/api/note`       | Note on/off (`on` defaults to true)         |
@@ -218,7 +219,7 @@ src/
   engine.rs       # synthesis engine (voices, envelopes, output mix)
   server.rs       # HTTP routes + GUI assets (embedded)
   client.rs       # HTTP client used by the TUI
-  edit.rs         # field/LFO editing helpers (OP_FIELDS, ranges)
+  edit.rs         # field/LFO/FX editing helpers (OP_FIELDS, FX_FIELDS, ranges)
   wav.rs          # WAV I/O (offline render)
   tui.rs          # ratatui UI
   bin/
