@@ -9,15 +9,18 @@ to ringing notes.
 
 ## Features
 
-- DX7-style FM synthesis: 32 algorithms, 6 operators, envelope + LFO, feedback
+- DX7-style FM synthesis: 32 algorithms, 6 operators, amplitude envelope +
+  pitch envelope (PEG), LFO, feedback
 - 128-instrument factory bank (`instruments/`, five groups: piano, e.piano,
   organ, strings, synth) with keyboard level/rate scaling (KLS/KRS); tonal
   voices keep every active carrier on an integer ratio — unison width comes
   from `detune`, and a QA test enforces it (`tonal_carriers_use_harmonic_ratios`)
 - Studio browser GUI (embedded HTML/CSS/JS): SVG algorithm diagram, operator
-  strip with mute/solo/copy/paste, draggable ADSR envelope editor, 20-field
-  operator inspector, bend/mod wheels, sustain toggle and a C3–B4 keyboard
-  with velocity by strike height
+  strip with mute/solo/copy/paste, draggable ADSR envelope editor, 22-field
+  operator inspector (incl. output level and fixed-frequency operators),
+  searchable 128-patch bank, master FX rack (reverb/chorus) with an osc
+  key-sync toggle, bend/mod wheels, sustain and a C3–B4 keyboard with
+  velocity by strike height
 - Terminal UI (ratatui): operator list with level sparklines, envelope graph,
   algorithm matrix, Voice/FX panel, bank browser and full keyboard/mouse control
 - MIDI input over midir (hardware ports plus an optional virtual `synth2`
@@ -153,23 +156,32 @@ synth2-server --export-bank [DIR]        # default DIR: instruments
 
 ### Web GUI
 
-- Piano keyboard (C3–B4 window): QWERTY playback rows — white `Z S X D C V G B
-  H N J M`, black `Q 2 W 3 E R 5 T 6 Y`; `Oct −` / `Oct +` shift the window.
-  On-screen keys are clickable/draggable and click velocity follows the strike
-  height on the key.
-- `Space` — sustain toggle; `Enter` — audition; `,` / `.` — previous / next
-  instrument; `[` / `]` — previous / next group; `Esc` — close popovers.
+- Piano keyboard (C3–B4 window): playback row `A W S E D F T G Y H U J K`
+  plays C3 up to C4 including the black keys; `Z` / `X` shift the octave
+  window. Keys are matched by physical key (`e.code`), so the row works on
+  any keyboard layout. On-screen keys are clickable/draggable and click
+  velocity follows the strike height on the key.
+- `1`–`6` — select operator; `Space` — sustain; `Enter` — audition;
+  `[` / `]` — previous / next instrument (`Shift` — group); `/` — focus the
+  bank search; `Esc` — layered: clears the search, closes popovers, or
+  panics (all notes off + stuck highlights cleared).
 - Operator strip: click a card to select it; `M` / `S` / copy / paste buttons
-  per operator (levels are stashed and restored on unmute).
+  per operator (levels are stashed and restored on unmute); fixed-frequency
+  operators show their frequency in Hz instead of a ratio.
 - Envelope panel: drag the four ADSR points — horizontal = rate, vertical =
   level; readout under the graph.
-- Inspector: 20 operator fields in four sections (oscillator & pitch, envelope
-  rates & levels, dynamics & LFO sensitivity, keyboard level scaling), plus
-  an "All 6 operators" view.
+- Inspector: 22 operator fields in four sections (oscillator, pitch & output,
+  envelope rates & levels, dynamics & LFO sensitivity, keyboard level
+  scaling with a C4 readout), plus an "All 6 operators" matrix view.
 - Bottom dock: bend (spring-loaded) and mod wheels, sustain button, octave
-  shift; group chips and a preset dropdown filter the 128-instrument bank.
-- Drag/wheel on a knob or slider adjusts it; arrow keys (←→ ±1, ↑↓ ±5) and
-  `Tab` cycle the selected field.
+  shift; group chips, a text search box and a preset dropdown filter the
+  128-instrument bank.
+- Left column: algorithm stepper with feedback and an oscillator key-sync
+  toggle, the LFO section and a master FX rack (reverb mix/decay/damp,
+  chorus mix, 0..99).
+- Drag or wheel on a slider adjusts it (±1, Shift ±5); double-click resets it
+  to the factory value. Edits apply optimistically and never snap back while
+  the 250 ms state poll runs.
 
 ## HTTP API
 
@@ -200,13 +212,13 @@ synth2-server --export-bank [DIR]        # default DIR: instruments
 
 ![Browser GUI](docs/screenshots/web-gui.png)
 
-*Studio browser GUI — algorithm diagram, operator strip, draggable ADSR and
-the C3–B4 keyboard (GRAND 1, UI 5)*
+*Studio browser GUI — algorithm diagram, operator strip, draggable ADSR,
+master FX rack and the C3–B4 keyboard (CHORUS E.PIANO)*
 
 ![TUI client](docs/screenshots/tui.png)
 
-*TUI client — operator list, 20-field editor, algorithm matrix and envelope
-graph*
+*TUI client — operator list, 22-field editor, algorithm matrix, envelope
+graph and Voice/FX panel (CHORUS E.PIANO)*
 
 ## Project layout
 
@@ -239,7 +251,7 @@ patches/          # user-saved patches
 cargo test --workspace
 ```
 
-runs the 126 unit and integration tests (engine, dx7 bank QA suite, MIDI
+runs the 153 unit and integration tests (engine, dx7 bank QA suite, MIDI
 parser, server handlers, offline render, TUI logic, virtual MIDI port). The
 bank QA suite guards the sound design: decay polarity and two-stage sustain,
 audible top register under KLS, active feedback operators and the harmonic-
